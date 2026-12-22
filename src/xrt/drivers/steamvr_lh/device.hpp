@@ -40,6 +40,7 @@
 
 class Context;
 struct InputClass;
+struct RememberedDevice;
 
 struct DeviceBuilder : public xrt::auxiliary::util::Pinned
 {
@@ -108,8 +109,36 @@ public:
 		return h;
 	}
 
+	//! Whether this is a remembered device the lighthouse driver has not found yet. Call with `devices_mut` held.
+	bool
+	is_asleep_locked() const
+	{
+		return this->driver == nullptr;
+	}
+
+	//! Call with `devices_mut` held.
+	void
+	set_driver_locked(vr::ITrackedDeviceServerDriver *new_driver)
+	{
+		this->driver = new_driver;
+	}
+
+	//! Call with `devices_mut` held.
+	void
+	set_inputs_active_locked(bool active)
+	{
+		for (xrt_input &input : this->inputs_vec) {
+			input.active = active;
+		}
+	}
+
 protected:
 	Device(const DeviceBuilder &builder);
+
+	//! Empty if the property isn't set.
+	std::string
+	get_string_property(vr::ETrackedDeviceProperty prop) const;
+
 	std::shared_ptr<Context> ctx;
 	vr::PropertyContainerHandle_t container_handle{0};
 	std::unordered_map<vr::ETrackedDeviceProperty, Property> properties;
@@ -292,7 +321,18 @@ public:
 	xrt_result_t
 	notify_chirality(bool has_chirality, xrt_hand chirality);
 
+	//! Describe this activated device, so that @ref restore_locked can recreate it. Call with `devices_mut` held.
+	RememberedDevice
+	remember_locked() const;
+
+	//! Set up a device that is asleep the way it was last time. Call with `devices_mut` held.
+	void
+	restore_locked(const RememberedDevice &remembered);
+
 protected:
+	void
+	add_hand_tracking_input(xrt_hand hand, const char *path);
+
 	void
 	generate_palm_pose_offset(std::span<const vr::VRBoneTransform_t> bones, xrt_hand hand);
 

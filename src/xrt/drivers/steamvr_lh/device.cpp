@@ -37,6 +37,7 @@
 #include "openvr_driver.h"
 
 #include "device.hpp"
+#include "remembered.hpp"
 
 #include <cmath>
 #include <functional>
@@ -363,10 +364,13 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 		auto *dev = static_cast<Device *>(xdev);
 		auto &ctx = dev->ctx;
 
-		if (debug_get_bool_option_lh_standby_on_exit()) {
-			dev->driver->EnterStandby();
+		// Null for a remembered device that never woke up.
+		if (dev->driver != nullptr) {
+			if (debug_get_bool_option_lh_standby_on_exit()) {
+				dev->driver->EnterStandby();
+			}
+			dev->driver->Deactivate();
 		}
-		dev->driver->Deactivate();
 
 		// The context outlives us until the last device releases it, and its frame thread keeps
 		// running that whole time - unregister before tearing anything down so it cannot reach us.
@@ -407,6 +411,14 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 void
 Device::set_input_class(const InputClass *input_class)
 {
+	// A remembered device already has its inputs when it wakes up, and clients rely on them.
+	if (!inputs_vec.empty() && this->input_class != nullptr) {
+		if (this->input_class != input_class) {
+			DEV_ERR("Input class of %s changed, forget it and restart", serial);
+		}
+		return;
+	}
+
 	// this should only be called once, or after clearing the inputs (see HmdDevice::set_hmd_class)
 	assert(inputs_vec.empty());
 	this->input_class = input_class;
@@ -531,14 +543,80 @@ ControllerDevice::set_skeleton(std::span<const vr::VRBoneTransform_t> bones,
 	assert(bones.size() == eBone_Count);
 	generate_palm_pose_offset(bones, hand);
 	if (!is_simulated && debug_get_bool_option_lh_emulate_hand()) {
-		assert(inputs_vec.capacity() >= inputs_vec.size() + 1);
-		const xrt_input_name tracker_name =
-		    (hand == XRT_HAND_RIGHT) ? XRT_INPUT_HT_CONFORMING_RIGHT : XRT_INPUT_HT_CONFORMING_LEFT;
-		inputs_vec.push_back({true, 0, tracker_name, {}});
-		inputs_map.insert({path, &inputs_vec.back()});
-		this->input_count = inputs_vec.size();
-		has_hand_tracking = true;
+		add_hand_tracking_input(hand, path);
 	}
+}
+
+void
+ControllerDevice::add_hand_tracking_input(xrt_hand hand, const char *path)
+{
+	// Already there if this is a remembered device waking up.
+	if (has_hand_tracking) {
+		return;
+	}
+
+	assert(inputs_vec.capacity() >= inputs_vec.size() + 1);
+	const xrt_input_name tracker_name =
+	    (hand == XRT_HAND_RIGHT) ? XRT_INPUT_HT_CONFORMING_RIGHT : XRT_INPUT_HT_CONFORMING_LEFT;
+	inputs_vec.push_back({true, 0, tracker_name, {}});
+	inputs_map.insert({path, &inputs_vec.back()});
+	this->input_count = inputs_vec.size();
+	has_hand_tracking = true;
+}
+
+RememberedDevice
+ControllerDevice::remember_locked() const
+{
+	RememberedDevice r{};
+	r.serial = this->serial;
+	r.profile = get_string_property(vr::Prop_InputProfilePath_String);
+	r.manufacturer = get_string_property(vr::Prop_ManufacturerName_String);
+	r.model = get_string_property(vr::Prop_ModelNumber_String);
+	if (auto it = properties.find(vr::Prop_ControllerRoleHint_Int32);
+	    it != properties.end() && it->second.buffer.size() == sizeof(r.role)) {
+		std::memcpy(&r.role, it->second.buffer.data(), sizeof(r.role));
+	}
+	r.haptic = this->output != nullptr;
+	r.hand_tracking = this->has_hand_tracking;
+	r.palm_offsets = this->palm_offsets;
+	return r;
+}
+
+void
+ControllerDevice::restore_locked(const RememberedDevice &remembered)
+{
+	auto write = [this](vr::ETrackedDeviceProperty prop, vr::PropertyTypeTag_t tag, void *data, size_t size) {
+		vr::PropertyWrite_t w{};
+		w.prop = prop;
+		w.writeType = vr::EPropertyWriteType::PropertyWrite_Set;
+		w.pvBuffer = data;
+		w.unBufferSize = (uint32_t)size;
+		w.unTag = tag;
+		handle_property_write(w);
+	};
+	auto write_string = [&](vr::ETrackedDeviceProperty prop, std::string value) {
+		// The lighthouse driver includes the terminator in the size.
+		write(prop, vr::k_unStringPropertyTag, value.data(), value.size() + 1);
+	};
+
+	// Same path as the lighthouse driver's own writes, so the result is the same too.
+	write_string(vr::Prop_InputProfilePath_String, remembered.profile);
+	write_string(vr::Prop_ManufacturerName_String, remembered.manufacturer);
+	write_string(vr::Prop_ModelNumber_String, remembered.model);
+	int32_t role = remembered.role;
+	write(vr::Prop_ControllerRoleHint_Int32, vr::k_unInt32PropertyTag, &role, sizeof(role));
+
+	if (remembered.haptic) {
+		// Not a valid handle, the driver hands us the real one when the device wakes up.
+		set_haptic_handle(vr::k_ulInvalidInputComponentHandle);
+	}
+	if (remembered.hand_tracking && input_class != nullptr) {
+		const bool right = skeleton_hand == XRT_HAND_RIGHT;
+		add_hand_tracking_input(skeleton_hand, right ? "/skeleton/hand/right" : "/skeleton/hand/left");
+	}
+	this->palm_offsets = remembered.palm_offsets;
+
+	set_inputs_active_locked(false);
 }
 
 void
@@ -692,10 +770,12 @@ Device::get_input_from_name(const std::string_view name)
 void
 ControllerDevice::set_haptic_handle(vr::VRInputComponentHandle_t handle)
 {
-	// this should only be set once
-	assert(output == nullptr);
 	DEV_DEBUG("setting haptic handle for %" PRIu64, handle);
 	haptic_handle = handle;
+	// Already there if this is a remembered device waking up.
+	if (output != nullptr) {
+		return;
+	}
 	xrt_output_name name;
 	switch (this->name) {
 	case XRT_DEVICE_VIVE_WAND: {
@@ -1007,6 +1087,9 @@ ControllerDevice::set_output(xrt_output_name name, const xrt_output_value *value
 {
 	const auto &vib = value->vibration;
 	if (vib.amplitude == 0.0)
+		return XRT_SUCCESS;
+	// Asleep
+	if (haptic_handle == vr::k_ulInvalidInputComponentHandle)
 		return XRT_SUCCESS;
 	vr::VREvent_HapticVibration_t event;
 	event.containerHandle = container_handle;
@@ -1407,6 +1490,17 @@ Device::handle_generic_property_write(const vr::PropertyWrite_t &prop)
 		break;
 	}
 	return vr::ETrackedPropertyError::TrackedProp_Success;
+}
+
+std::string
+Device::get_string_property(vr::ETrackedDeviceProperty prop) const
+{
+	auto it = properties.find(prop);
+	if (it == properties.end()) {
+		return {};
+	}
+	std::string value(it->second.buffer.begin(), it->second.buffer.end());
+	return value.substr(0, value.find('\0'));
 }
 
 vr::ETrackedPropertyError

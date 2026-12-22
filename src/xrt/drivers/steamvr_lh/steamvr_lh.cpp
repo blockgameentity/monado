@@ -18,6 +18,7 @@
 
 #include "util/u_var.h"
 #include "util/u_device.h"
+#include "util/u_file.h"
 #include "util/u_time.h"
 #include "util/u_tracking_origin.h"
 
@@ -33,6 +34,7 @@
 
 #include "steamvr_lh_interface.h"
 #include "device.hpp"
+#include "remembered.hpp"
 
 #include <cstring>
 #include <dlfcn.h>
@@ -43,6 +45,8 @@
 #include <filesystem>
 #include <istream>
 #include <algorithm>
+#include <climits>
+#include <optional>
 
 namespace {
 
@@ -92,6 +96,7 @@ namespace {
 DEBUG_GET_ONCE_LOG_OPTION(lh_log, "LIGHTHOUSE_LOG", U_LOGGING_INFO)
 DEBUG_GET_ONCE_BOOL_OPTION(lh_load_slimevr, "LH_LOAD_SLIMEVR", false)
 DEBUG_GET_ONCE_NUM_OPTION(lh_discover_wait_ms, "LH_DISCOVER_WAIT_MS", 3000)
+DEBUG_GET_ONCE_BOOL_OPTION(lh_remember_devices, "LH_REMEMBER_DEVICES", false)
 DEBUG_GET_ONCE_FLOAT_OPTION(lh_stick_deadzone, "LH_STICK_DEADZONE", 0)
 
 static constexpr size_t MAX_CONTROLLERS = 16;
@@ -184,7 +189,20 @@ Context::create(const std::string &steam_install,
 Context::Context(const std::string &steam_install, const std::string &steamvr_install, u_logging_level level)
     : xrt_tracking_origin{}, settings(steam_install, steamvr_install, this), resources(level, steamvr_install),
       log_level(level), frame_thread_run(true), frame_thread()
-{}
+{
+	if (!debug_get_bool_option_lh_remember_devices()) {
+		return;
+	}
+	char path[PATH_MAX];
+	int len = u_file_get_path_in_config_dir("steamvr_lh_devices.tsv", path, sizeof(path));
+	if (len <= 0 || (size_t)len >= sizeof(path)) {
+		CTX_WARN("No config directory, can't remember devices");
+		return;
+	}
+	this->remembered_path = path;
+	this->remembered = remembered_devices_load(this->remembered_path);
+	CTX_INFO("Remembering %zu lighthouse devices from %s", this->remembered.size(), path);
+}
 
 Context::~Context()
 {
@@ -327,17 +345,83 @@ Context::setup_hmd(const char *serial, vr::ITrackedDeviceServerDriver *driver)
 	return true;
 }
 
+int
+Context::find_asleep_locked(const char *serial) const
+{
+	for (size_t i = 0; i < MAX_CONTROLLERS; ++i) {
+		if (controller[i] != nullptr && controller[i]->is_asleep_locked() &&
+		    std::strncmp(controller[i]->serial, serial, XRT_DEVICE_NAME_LEN - 1) == 0) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+void
+Context::add_asleep_devices_locked()
+{
+	std::lock_guard lk(this->remembered_mut);
+
+	for (const RememberedDevice &r : this->remembered) {
+		size_t free_idx = MAX_CONTROLLERS;
+		bool found = false;
+		for (size_t i = 0; i < MAX_CONTROLLERS; ++i) {
+			if (controller[i] == nullptr) {
+				free_idx = std::min(free_idx, i);
+			} else if (r.serial == controller[i]->serial) {
+				found = true;
+			}
+		}
+		if (found) {
+			continue;
+		}
+		if (free_idx == MAX_CONTROLLERS) {
+			CTX_WARN("No room for remembered device %s", r.serial.c_str());
+			break;
+		}
+
+		CTX_INFO("Device %s (%s) is off, it can be turned on at any time", r.serial.c_str(), r.model.c_str());
+		auto *device = new ControllerDevice(
+		    free_idx + 1, DeviceBuilder{this->shared_from_this(), nullptr, r.serial.c_str(), STEAM_INSTALL_DIR});
+		device->restore_locked(r);
+		controller[free_idx] = device;
+	}
+}
+
+void
+Context::remember(const RememberedDevice &device)
+{
+	// Without a profile we don't know its inputs.
+	if (this->remembered_path.empty() || device.profile.empty()) {
+		return;
+	}
+
+	std::lock_guard lk(this->remembered_mut);
+	if (remembered_devices_update(this->remembered, device) &&
+	    !remembered_devices_save(this->remembered_path, this->remembered)) {
+		CTX_WARN("Failed to write %s", this->remembered_path.c_str());
+	}
+}
+
 bool
 Context::setup_controller(const char *serial, vr::ITrackedDeviceServerDriver *driver)
 {
 	size_t device_idx = 0;
 	ControllerDevice *device = nullptr;
+	bool woke_up = false;
 
 	{
 		std::lock_guard lk(this->devices_mut);
 
+		if (int idx = find_asleep_locked(serial); idx >= 0) {
+			device_idx = (size_t)idx;
+			device = controller[device_idx];
+			device->set_driver_locked(driver);
+			woke_up = true;
+		}
+
 		// Find the first available slot for a new controller
-		for (; device_idx < MAX_CONTROLLERS; ++device_idx) {
+		for (; !woke_up && device_idx < MAX_CONTROLLERS; ++device_idx) {
 			if (!controller[device_idx])
 				break;
 		}
@@ -352,9 +436,11 @@ Context::setup_controller(const char *serial, vr::ITrackedDeviceServerDriver *dr
 		// Create the new controller and claim its slot before activating it: the driver writes its
 		// properties and creates its input components from within Activate, and those callbacks have to
 		// be able to find it.
-		device = new ControllerDevice(
-		    device_idx + 1, DeviceBuilder{this->shared_from_this(), driver, serial, STEAM_INSTALL_DIR});
-		controller[device_idx] = device;
+		if (!woke_up) {
+			device = new ControllerDevice(device_idx + 1, DeviceBuilder{this->shared_from_this(), driver,
+			                                                            serial, STEAM_INSTALL_DIR});
+			controller[device_idx] = device;
+		}
 	}
 
 	// Never call into the driver with `devices_mut` held: it takes its own locks here, and calls back into
@@ -362,7 +448,29 @@ Context::setup_controller(const char *serial, vr::ITrackedDeviceServerDriver *dr
 	vr::EVRInitError err = driver->Activate(device_idx + 1);
 	if (err != vr::VRInitError_None) {
 		CTX_ERR("Activating controller failed: error %u", err);
+		if (woke_up) {
+			std::lock_guard lk(this->devices_mut);
+			if (controller[device_idx] == device) {
+				device->set_driver_locked(nullptr);
+			}
+		}
 		return false;
+	}
+
+	std::optional<RememberedDevice> description;
+	{
+		std::lock_guard lk(this->devices_mut);
+		// Monado may have destroyed it in the meantime.
+		if (controller[device_idx] == device) {
+			device->set_inputs_active_locked(true);
+			description = device->remember_locked();
+		}
+	}
+	if (description) {
+		remember(*description);
+	}
+	if (woke_up) {
+		CTX_INFO("Device %s woke up", serial);
 	}
 
 	return true;
@@ -410,14 +518,17 @@ Context::TrackedDeviceAdded(const char *pchDeviceSerialNumber,
 	{
 		std::lock_guard lk(this->devices_mut);
 
-		if (!this->in_setup) {
+		const bool is_controller = eDeviceClass == vr::TrackedDeviceClass_Controller ||
+		                           eDeviceClass == vr::TrackedDeviceClass_GenericTracker;
+		if (this->in_setup) {
+			this->extend_discover();
+		} else if (!is_controller || find_asleep_locked(pchDeviceSerialNumber) < 0) {
 			// devices appearing after setup are not added to xrt_system_devices and would be leaked on
 			// exit
-			CTX_WARN("Cannot add device after setup; consider increasing LH_DISCOVER_WAIT_MS");
+			CTX_WARN("Cannot add device %s after setup; restart Monado with it on once",
+			         pchDeviceSerialNumber);
 			return false;
 		}
-
-		this->extend_discover();
 
 		// The setup below runs without `devices_mut` held, and publishes the device before the driver has
 		// finished activating it - keep discovery from ending in the middle of that.
@@ -1072,6 +1183,8 @@ steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices *xsys
 
 	std::lock_guard lk(ctx->devices_mut);
 	ctx->in_setup = false;
+	// After the ones found, so that those are first in line for the hand roles.
+	ctx->add_asleep_devices_locked();
 
 	// Include the HMD
 	if (ctx->hmd) {

@@ -27,6 +27,7 @@
 #include "server.hpp"
 #include "blockqueue.hpp"
 #include "paths.hpp"
+#include "../remembered.hpp"
 
 #include "xrt/xrt_tracking.h"
 
@@ -101,7 +102,23 @@ private:
 	setup_controller(const char *serial, vr::ITrackedDeviceServerDriver *driver);
 	std::vector<vr::IServerTrackedDeviceProvider *> providers;
 
+	//! Index of the sleeping device with this serial, or -1. Call with `devices_mut` held.
+	int
+	find_asleep_locked(const char *serial) const;
+
+	//! Devices from earlier runs, locked by `remembered_mut`.
+	std::vector<RememberedDevice> remembered;
+	std::mutex remembered_mut;
+	std::string remembered_path;
+
+	void
+	remember(const RememberedDevice &device);
+
 public:
+	//! Create devices that are asleep for remembered ones not found yet. Call with `devices_mut` held.
+	void
+	add_asleep_devices_locked();
+
 	Context(const std::string &steam_install, const std::string &steamvr_install, u_logging_level level);
 
 	// These are owned by Monado, context is destroyed when these are destroyed

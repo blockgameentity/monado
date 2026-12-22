@@ -643,6 +643,7 @@ if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)
 		drv_steamvr_lh STATIC
 		steamvr_lh/steamvr_lh.cpp
 		steamvr_lh/device.cpp
+		steamvr_lh/remembered.cpp
 		steamvr_lh/interfaces/driver_manager.cpp
 		steamvr_lh/interfaces/iobuffer.cpp
 		steamvr_lh/interfaces/resources.cpp
