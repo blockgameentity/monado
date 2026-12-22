@@ -1,0 +1,80 @@
+// Copyright 2026, Monado authors.
+// SPDX-License-Identifier: BSL-1.0
+/*
+ * Motion smoothing, pass 3: turn the raw flow of the optical flow engine
+ * into what layer.comp reads.
+ *
+ * Output per flow texel: xy is the flow in uv of the newer frame, z is a
+ * confidence in [0, 1] and w is the forward-backward error in luma pixels,
+ * for debugging.
+ *
+ * The flow goes from the newer frame to the older (re-projected) one, so
+ * newer(p) ~ older(p + flow). A thing seen at p now will be at p - flow one
+ * frame interval earlier and so, extrapolating, a thing shown at p comes
+ * from p + k * flow of the newer frame.
+ */
+
+#version 460
+
+// Pixels per step of the flow images, they are R16G16_S10_5 and are read as
+// R16G16_SINT, so 1/32 for the 5 bits after the point.
+layout(constant_id = 0) const float k_flow_unit = 1.0 / 32.0;
+// How many luma pixels one flow texel covers.
+layout(constant_id = 1) const int k_grid = 4;
+// Flow longer than this many luma pixels is not trusted at all.
+layout(constant_id = 2) const float k_max_pixels = 48.0;
+// Forward-backward error in luma pixels where confidence has dropped to zero.
+layout(constant_id = 3) const float k_fb_error = 1.5;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform isampler2D fwd;
+layout(set = 0, binding = 1) uniform isampler2D bwd;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly restrict image2D dst;
+
+vec2 fetch(isampler2D s, ivec2 p)
+{
+	ivec2 size = textureSize(s, 0);
+	p = clamp(p, ivec2(0), size - 1);
+	return vec2(texelFetch(s, p, 0).xy) * k_flow_unit;
+}
+
+// Bilinear, in flow texel units with texel centres at integer + 0.5.
+vec2 bilinear(isampler2D s, vec2 pos)
+{
+	vec2 q = pos - 0.5;
+	ivec2 i = ivec2(floor(q));
+	vec2 f = q - vec2(i);
+	vec2 a = mix(fetch(s, i), fetch(s, i + ivec2(1, 0)), f.x);
+	vec2 b = mix(fetch(s, i + ivec2(0, 1)), fetch(s, i + ivec2(1, 1)), f.x);
+	return mix(a, b, f.y);
+}
+
+void main()
+{
+	ivec2 size = imageSize(dst);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= size.x || p.y >= size.y) {
+		return;
+	}
+
+	vec2 luma_size = vec2(size * k_grid);
+	vec2 f = fetch(fwd, p);
+
+	// Where this pixel is in the older image, in flow texels.
+	vec2 pos = vec2(p) + 0.5;
+	vec2 pos_old = pos + f / float(k_grid);
+	vec2 b = bilinear(bwd, pos_old);
+
+	float err = length(f + b);
+	float conf = 1.0 - smoothstep(0.35 * k_fb_error, k_fb_error, err);
+
+	// Nothing to learn when the match leaves the older image.
+	vec2 edge = min(pos_old, vec2(size) - pos_old);
+	conf *= smoothstep(0.0, 2.0, min(edge.x, edge.y));
+
+	// Very fast things are not tracked reliably, do not guess.
+	conf *= 1.0 - smoothstep(0.5 * k_max_pixels, k_max_pixels, length(f));
+
+	imageStore(dst, p, vec4(f / luma_size, conf, err));
+}

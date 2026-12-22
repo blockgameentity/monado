@@ -30,6 +30,10 @@ struct render_shaders
 	VkShaderModule layer_comp;
 	VkShaderModule distortion_comp;
 
+	//! Motion smoothing, see comp_smoothing.h.
+	VkShaderModule smooth_prep_comp;
+	VkShaderModule smooth_resolve_comp;
+
 	VkShaderModule mesh_vert;
 	VkShaderModule mesh_frag;
 

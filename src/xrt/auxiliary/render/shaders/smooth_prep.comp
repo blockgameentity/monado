@@ -1,0 +1,71 @@
+// Copyright 2026, Monado authors.
+// SPDX-License-Identifier: BSL-1.0
+/*
+ * Motion smoothing, pass 1: make the small luma image the optical flow
+ * engine looks at.
+ *
+ * Mode 0 reads the app's colour image (through its sub image rect) and
+ * box-filters it down.
+ *
+ * Mode 1 reads the luma image of the older app frame and re-projects it to
+ * the head pose the newer frame was rendered with, so that the flow only
+ * sees how the scene moved and not how the head turned in between.
+ */
+
+#version 460
+
+layout(constant_id = 0) const bool k_from_luma = false;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 2, r8) uniform writeonly restrict image2D dst;
+
+layout(push_constant) uniform Params
+{
+	// Timewarp matrix from render_calc_time_warp_matrix, mode 1 only.
+	mat4 warp;
+	// From uv to tangent lengths of the output fov, mode 1 only.
+	vec4 pre;
+	// Sub image rect of the app image, xy offset zw scale, mode 0 only.
+	vec4 post;
+	// Half a box tap in source uv, mode 0 only.
+	vec4 tap;
+} pc;
+
+float luma(vec3 rgb)
+{
+	return sqrt(clamp(dot(rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0));
+}
+
+void main()
+{
+	ivec2 size = imageSize(dst);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= size.x || p.y >= size.y) {
+		return;
+	}
+
+	vec2 uv = (vec2(p) + 0.5) / vec2(size);
+	float l;
+
+	if (k_from_luma) {
+		// Same maths as transform_uv_fov_timewarp in layer.comp.
+		vec4 values = vec4(uv, -1, 1);
+		values.xy = fma(values.xy, pc.pre.zw, pc.pre.xy);
+		values.y = -values.y;
+		values = pc.warp * values;
+		values.xy = values.xy * (1.0 / max(values.w, 0.00001));
+		values.xy = values.xy * 0.5 + 0.5;
+		l = texture(src, values.xy).r;
+	} else {
+		vec2 c = fma(uv, pc.post.zw, pc.post.xy);
+		vec2 t = pc.tap.xy;
+		l = 0.25 * (luma(texture(src, c + vec2(-t.x, -t.y)).rgb) + //
+		            luma(texture(src, c + vec2(t.x, -t.y)).rgb) +  //
+		            luma(texture(src, c + vec2(-t.x, t.y)).rgb) +  //
+		            luma(texture(src, c + vec2(t.x, t.y)).rgb));
+	}
+
+	imageStore(dst, p, vec4(l));
+}

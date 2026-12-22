@@ -18,6 +18,8 @@ set(SHADERS
     layer.comp
     mesh.frag
     mesh.vert
+    smooth_prep.comp
+    smooth_resolve.comp
     layer_cylinder.frag
     layer_cylinder.vert
     layer_equirect2.frag

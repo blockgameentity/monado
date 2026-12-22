@@ -41,6 +41,8 @@
 #include "layer_quad.frag.h"
 #include "mesh.frag.h"
 #include "mesh.vert.h"
+#include "smooth_prep.comp.h"
+#include "smooth_resolve.comp.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -112,6 +114,9 @@ render_shaders_load(struct render_shaders *s, struct vk_bundle *vk)
 
 	LOAD(distortion_comp);
 
+	LOAD(smooth_prep_comp);
+	LOAD(smooth_resolve_comp);
+
 	LOAD(mesh_vert);
 	LOAD(mesh_frag);
 
@@ -137,6 +142,8 @@ render_shaders_fini(struct render_shaders *s, struct vk_bundle *vk)
 	D(ShaderModule, s->clear_comp);
 	D(ShaderModule, s->distortion_comp);
 	D(ShaderModule, s->layer_comp);
+	D(ShaderModule, s->smooth_prep_comp);
+	D(ShaderModule, s->smooth_resolve_comp);
 	D(ShaderModule, s->mesh_vert);
 	D(ShaderModule, s->mesh_frag);
 

@@ -24,6 +24,8 @@ add_library(
 	comp_scratch.h
 	comp_semaphore.h
 	comp_semaphore.c
+	comp_smoothing.c
+	comp_smoothing.h
 	comp_swapchain.h
 	comp_swapchain.c
 	comp_sync.h
@@ -42,3 +44,27 @@ target_link_libraries(
 		aux_shaders
 		aux_allocation
 	)
+
+# Headless test of motion smoothing, only built when asked for by name.
+if(XRT_HAVE_VULKAN)
+	add_executable(
+		smoothing_flow_test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/smoothing_flow_test.c
+		)
+	target_link_libraries(
+		smoothing_flow_test
+		PRIVATE
+			comp_util
+			aux_render
+			aux_shaders
+			aux_vk
+			aux_math
+			aux_util
+			aux_os
+			xrt-interfaces
+			m
+		)
+	target_include_directories(
+		smoothing_flow_test PRIVATE ${CMAKE_SOURCE_DIR}/src/xrt/auxiliary
+		${CMAKE_SOURCE_DIR}/src/xrt/compositor
+		)
+endif()
