@@ -249,6 +249,14 @@ do_cs_projection_layer(const struct comp_layer *layer,
 	src_image_views[cur_image] = get_image_view(image, layer_data->flags, array_index);
 	ubo_data->layers[cur_layer + 0].image_info.color_image_index = cur_image++;
 
+	// Motion smoothing, see comp_smoothing.h.
+	if (layer->smoothing.flow[view_index] != VK_NULL_HANDLE) {
+		src_samplers[cur_image] = clamp_to_edge;
+		src_image_views[cur_image] = layer->smoothing.flow[view_index];
+		ubo_data->layers[cur_layer].image_info.flow_image_index = cur_image++;
+		ubo_data->layers[cur_layer].image_info.flow_scale = layer->smoothing.scale;
+	}
+
 	// Depth
 	if (layer_data->type == XRT_LAYER_PROJECTION_DEPTH) {
 		uint32_t d_array_index = dvd->sub.array_index;
@@ -637,8 +645,8 @@ comp_render_cs_layer(struct render_compute *render,
 		switch (data->type) {
 		case XRT_LAYER_CYLINDER: required_image_samplers = 1; break;
 		case XRT_LAYER_EQUIRECT2: required_image_samplers = 1; break;
-		case XRT_LAYER_PROJECTION: required_image_samplers = 1; break;
-		case XRT_LAYER_PROJECTION_DEPTH: required_image_samplers = 2; break;
+		case XRT_LAYER_PROJECTION: required_image_samplers = 1 + (layer->smoothing.flow[view_index] != NULL); break;
+		case XRT_LAYER_PROJECTION_DEPTH: required_image_samplers = 2 + (layer->smoothing.flow[view_index] != NULL); break;
 		case XRT_LAYER_QUAD: required_image_samplers = 1; break;
 		default:
 			VK_ERROR(render->r->vk, "Skipping layer #%u, unknown type: %u", c_layer_i, data->type);
@@ -649,6 +657,10 @@ comp_render_cs_layer(struct render_compute *render,
 		if (cur_image + required_image_samplers > render->r->compute.layer.image_array_size) {
 			break;
 		}
+
+		// No motion smoothing unless a projection layer asks for it below.
+		ubo_data->layers[cur_layer].image_info.flow_image_index = UINT32_MAX;
+		ubo_data->layers[cur_layer].image_info.flow_scale = 0.0f;
 
 		switch (data->type) {
 		case XRT_LAYER_CYLINDER:

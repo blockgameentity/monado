@@ -37,8 +37,10 @@ struct image_info
 	uint depth_image_index;
 
 	// This struct is used in an array, gets padded to vec4.
-	uint _padding0;
-	uint _padding1;
+	// Motion smoothing: index of the flow image, ~0 for none, and how
+	// far to follow it.
+	uint flow_image_index;
+	float flow_scale;
 };
 
 // Must match render_chroma_key_info in C code.
@@ -439,6 +441,16 @@ vec4 do_projection_uv(vec2 view_uv, uint layer, out vec2 out_uv, out bool covere
 	// Apply FOV and timewarp transformation.
 	view_uv = transform_uv_fov_timewarp(view_uv, layer);
 
+	// Motion smoothing: the picture moves on between the app's frames,
+	// follow it from where the timewarp put us, with the flow of the
+	// frame this layer shows. The flow is in the same uv as view_uv here.
+	// Quad and the other layer types never get here.
+	vec2 sample_uv = view_uv;
+	if (LAYER.image_info.flow_image_index != 0xFFFFFFFFu) {
+		vec3 flow = texture(source[LAYER.image_info.flow_image_index], view_uv).xyz;
+		sample_uv = view_uv + LAYER.image_info.flow_scale * flow.z * flow.xy;
+	}
+
 	// Output view space coordinates, before subimage. Inset layer blend
 	// expects coordinates to be in range [0..1] across the layer, anything
 	// outside that is considered out of the view frustum, and sub image view
@@ -456,7 +468,7 @@ vec4 do_projection_uv(vec2 view_uv, uint layer, out vec2 out_uv, out bool covere
 	}
 
 	// Map from view space coordinates to sub image view coordinates.
-	vec2 image_uv = transform_uv_subimage(view_uv, layer);
+	vec2 image_uv = transform_uv_subimage(sample_uv, layer);
 
 	// Sample the source.
 	vec4 colour = vec4(texture(source[source_image_index], image_uv).rgba);

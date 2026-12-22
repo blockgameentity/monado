@@ -1276,9 +1276,10 @@ struct render_compute_layer_ubo_data
 			uint32_t color_image_index;
 			uint32_t depth_image_index;
 
-			//! @todo Implement separated samplers and images (and change to samplers[2])
-			uint32_t _padding0;
-			uint32_t _padding1;
+			//! Motion smoothing, index of the flow image, UINT32_MAX for none.
+			uint32_t flow_image_index;
+			//! Motion smoothing, how many app frame intervals to push by the flow.
+			float flow_scale;
 		} image_info;
 
 		//! Shared between cylinder and equirect2.

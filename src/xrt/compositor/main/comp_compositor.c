@@ -64,6 +64,8 @@
 #include "util/u_verify.h"
 
 #include "util/comp_vulkan.h"
+#include "util/comp_smoothing.h"
+#include "util/comp_render_helpers.h"
 #include "main/comp_compositor.h"
 #include "main/comp_frame.h"
 
@@ -316,6 +318,144 @@ can_do_one_projection_layer_fast_path(struct comp_compositor *c)
 	       type == XRT_LAYER_PROJECTION_DEPTH;
 }
 
+/*
+ *
+ * Motion smoothing, the compositor's side. The flow itself is in comp_smoothing.
+ *
+ */
+
+/*!
+ * Which layer to extrapolate: the bottom most projection layer that is not
+ * locked to the head. That is the game; overlays like WayVR are quad layers
+ * on top and are never touched.
+ */
+static struct comp_layer *
+smoothing_find_layer(struct comp_compositor *c)
+{
+	struct comp_layer_accum *accum = &c->base.layer_accum;
+
+	// Each layer takes one more sampler slot, keep clear of the limit.
+	if (c->nr.view_count != 2 || accum->layer_count > RENDER_MAX_LAYERS / 4) {
+		return NULL;
+	}
+
+	for (uint32_t i = 0; i < accum->layer_count; i++) {
+		struct comp_layer *layer = &accum->layers[i];
+		enum xrt_layer_type type = layer->data.type;
+		if (type != XRT_LAYER_PROJECTION && type != XRT_LAYER_PROJECTION_DEPTH) {
+			continue;
+		}
+		if (layer->data.flags & XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT) {
+			continue;
+		}
+		if (layer->sc_array[0] == NULL || layer->sc_array[1] == NULL) {
+			return NULL;
+		}
+		return layer;
+	}
+
+	return NULL;
+}
+
+//! Same for all of an app's layers of a frame, changes with the next frame.
+static int64_t
+smoothing_layer_key(const struct comp_layer *layer)
+{
+	return layer->data.timestamp ^ (int64_t)((uintptr_t)layer->sc_array[0] >> 4);
+}
+
+/*!
+ * Before drawing: if there is a finished flow for the app frame that is about
+ * to be shown again, hand it to the layer. Returns true if so, the fast path
+ * can not be used then as it has no place for it.
+ */
+static bool
+smoothing_prepare(struct comp_compositor *c)
+{
+	if (c->smoothing == NULL) {
+		return false;
+	}
+
+	struct comp_layer *layer = smoothing_find_layer(c);
+	if (layer == NULL) {
+		return false;
+	}
+
+	struct comp_smoothing_flow flow;
+	if (!comp_smoothing_get(c->smoothing, smoothing_layer_key(layer), &flow)) {
+		return false;
+	}
+
+	// The app frame's interval and how long after the frame's time this one is shown.
+	const int64_t interval_ns = flow.time_ns - flow.prev_time_ns;
+	if (interval_ns < 2 * U_TIME_1MS_IN_NS || interval_ns > 80 * U_TIME_1MS_IN_NS) {
+		return false;
+	}
+	const int64_t display_ns = c->frame.waited.predicted_display_time_ns;
+	const float k = (float)(display_ns - flow.time_ns) / (float)interval_ns;
+
+	// Fade out instead of following a stuck app forever.
+	float scale = k <= 1.0f ? k : 2.0f - k;
+	if (scale < 0.05f) {
+		return false;
+	}
+
+	for (uint32_t v = 0; v < 2; v++) {
+		layer->smoothing.flow[v] = flow.views[v];
+	}
+	layer->smoothing.scale = scale;
+	return true;
+}
+
+//! After drawing: if the app delivered a new frame, have its flow computed.
+static void
+smoothing_push(struct comp_compositor *c)
+{
+	if (c->smoothing == NULL) {
+		return;
+	}
+
+	struct comp_layer *layer = smoothing_find_layer(c);
+	if (layer == NULL) {
+		return;
+	}
+
+	const int64_t key = smoothing_layer_key(layer);
+	if (key == c->smoothing_last_key) {
+		return;
+	}
+	// Whatever happens, this frame's images are only good for a short time.
+	c->smoothing_last_key = key;
+
+	struct comp_smoothing_frame frame = {
+	    .key = key,
+	    .time_ns = layer->data.timestamp,
+	    .view_count = 2,
+	};
+
+	for (uint32_t v = 0; v < 2; v++) {
+		const struct xrt_layer_projection_view_data *vd = NULL;
+		if (layer->data.type == XRT_LAYER_PROJECTION) {
+			view_index_to_projection_data(v, &layer->data, &vd);
+		} else {
+			const struct xrt_layer_depth_data *dvd = NULL;
+			view_index_to_depth_data(v, &layer->data, &vd, &dvd);
+		}
+
+		const struct comp_swapchain *sc = (struct comp_swapchain *)comp_layer_get_swapchain(layer, v);
+		const struct comp_swapchain_image *image = &sc->images[vd->sub.image_index];
+
+		struct comp_smoothing_view *out = &frame.views[v];
+		out->color = get_image_view(image, layer->data.flags, vd->sub.array_index);
+		set_post_transform_rect(&layer->data, &vd->sub.norm_rect, false, &out->post);
+		out->pose = vd->pose;
+		out->fov = vd->fov;
+		out->extent = (VkExtent2D){(uint32_t)vd->sub.rect.extent.w, (uint32_t)vd->sub.rect.extent.h};
+	}
+
+	comp_smoothing_push(c->smoothing, &frame);
+}
+
 static XRT_CHECK_RESULT xrt_result_t
 compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sync_handle)
 {
@@ -329,7 +469,9 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	 * We have a fast path for single projection layer that goes directly
 	 * to the distortion shader, so no need to use the layer renderer.
 	 */
+	bool smoothing_active = smoothing_prepare(c);
 	bool fast_path =                              //
+	    !smoothing_active &&                      //
 	    !c->peek &&                               //
 	    !c->mirroring_to_debug_gui &&             //
 	    !c->debug.disable_fast_path &&            //
@@ -344,6 +486,9 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	if (xret != XRT_SUCCESS) {
 		return xret;
 	}
+
+	// Our own frame is on its way to the GPU, now spend a little time on the next one.
+	smoothing_push(c);
 
 	u_frame_times_widget_push_sample(&c->compositor_frame_times, os_monotonic_get_ns());
 
@@ -431,6 +576,9 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	// Need to do this as early as possible.
 	u_var_remove_root(c);
+
+	// Waits for the GPU, uses the device and the shaders.
+	comp_smoothing_destroy(&c->smoothing);
 
 	// Destroy any Vulkan resources, even if not used.
 	chl_scratch_free_resources(&c->scratch, &c->nr);
@@ -1067,6 +1215,15 @@ compositor_init_render_resources(struct comp_compositor *c)
 
 	if (!render_resources_init(&c->nr, &c->shaders, get_vk(c), c->xdev)) {
 		return false;
+	}
+
+	if (c->settings.motion_smoothing) {
+		if (!c->settings.use_compute) {
+			COMP_WARN(c, "Motion smoothing needs the compute compositor, it is off.");
+		} else {
+			// NULL, with a line logged, if the GPU can not do it.
+			c->smoothing = comp_smoothing_create(vk, &c->shaders, 4);
+		}
 	}
 
 	return true;

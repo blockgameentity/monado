@@ -15,6 +15,7 @@
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_limits.h"
 #include "xrt/xrt_results.h"
+#include "xrt/xrt_vulkan_includes.h"
 #include <assert.h>
 #include <stdint.h>
 
@@ -45,6 +46,19 @@ struct comp_layer
 	 * All basic (trivially-serializable) data associated with a layer.
 	 */
 	struct xrt_layer_data data;
+
+	/*!
+	 * Set by the compositor right before drawing, not by the clients.
+	 * Motion smoothing: the flow to extrapolate this layer with, see
+	 * comp_smoothing.h. Only for projection layers.
+	 */
+	struct
+	{
+		//! Flow image per view, RGBA16F, shader read only, NULL for none.
+		VkImageView flow[XRT_MAX_VIEWS];
+		//! How many app frame intervals to extrapolate.
+		float scale;
+	} smoothing;
 };
 
 

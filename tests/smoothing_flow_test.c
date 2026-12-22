@@ -376,7 +376,9 @@ read_flow(struct ctx *c, VkImage img, VkExtent2D ext)
 	VkCommandBuffer cmd = begin_cmd(c, &pool);
 	VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
 	                            .imageExtent = {ext.width, ext.height, 1}};
-	vk->vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &region);
+	barrier(c, cmd, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	vk->vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &region);
+	barrier(c, cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	end_cmd(c, cmd, pool);
 
 	void *p;

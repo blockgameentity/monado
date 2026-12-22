@@ -67,7 +67,7 @@ struct comp_smoothing_frame
 //! What layer.comp needs to extrapolate a frame.
 struct comp_smoothing_flow
 {
-	//! Flow image per eye, RGBA16F, xy flow in uv, z confidence, in GENERAL layout.
+	//! Flow image per eye, RGBA16F, xy flow in uv, z confidence, in shader read only layout.
 	VkImageView views[COMP_SMOOTHING_MAX_VIEWS];
 	//! Which of the result slots this is, for comp_smoothing_get_flow_image.
 	uint32_t slot;

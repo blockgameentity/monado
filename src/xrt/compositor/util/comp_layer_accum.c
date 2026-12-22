@@ -52,6 +52,10 @@ comp_layer_accum_begin(struct comp_layer_accum *cla, const struct xrt_layer_fram
 	cla->data = *data;
 	cla->layer_count = 0;
 
+	for (uint32_t i = 0; i < ARRAY_SIZE(cla->layers); i++) {
+		U_ZERO(&cla->layers[i].smoothing);
+	}
+
 	return XRT_SUCCESS;
 }
 

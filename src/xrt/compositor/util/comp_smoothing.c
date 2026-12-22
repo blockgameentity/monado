@@ -618,6 +618,30 @@ record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma)
 	return VK_SUCCESS;
 }
 
+static void
+set_out_layout(struct comp_smoothing *cs,
+               VkImage image,
+               VkImageLayout from,
+               VkImageLayout to,
+               VkPipelineStageFlags src_stage,
+               VkPipelineStageFlags dst_stage,
+               VkAccessFlags src_access,
+               VkAccessFlags dst_access)
+{
+	VkImageMemoryBarrier b = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+	    .srcAccessMask = src_access,
+	    .dstAccessMask = dst_access,
+	    .oldLayout = from,
+	    .newLayout = to,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .image = image,
+	    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+	};
+	cs->vk->vkCmdPipelineBarrier(cs->cmd_c, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
 static VkResult
 record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 {
@@ -634,11 +658,19 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 	vk->vkCmdBindPipeline(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->resolve_pipe);
 	for (uint32_t i = 0; i < cs->view_count; i++) {
 		struct view_resources *v = &cs->v[i];
+		set_out_layout(cs, v->out[slot].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+		               VK_ACCESS_SHADER_WRITE_BIT);
 		// Result goes into this slot's image.
 		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest, v->bwd.int_view, v->out[slot].view);
 		vk->vkCmdBindDescriptorSets(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->layout, 0, 1,
 		                            &v->ds_resolve, 0, NULL);
 		vk->vkCmdDispatch(cs->cmd_c, (cs->flow_extent.width + 7) / 8, (cs->flow_extent.height + 7) / 8, 1);
+		// The compositor reads it as an ordinary texture.
+		set_out_layout(cs, v->out[slot].image, VK_IMAGE_LAYOUT_GENERAL,
+		               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		               VK_ACCESS_SHADER_READ_BIT);
 	}
 	vk->vkCmdWriteTimestamp(cs->cmd_c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, cs->qp_main, 3);
 	vk->vkEndCommandBuffer(cs->cmd_c);

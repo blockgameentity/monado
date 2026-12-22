@@ -22,6 +22,8 @@
 #include "util/comp_sync.h"
 #include "util/comp_scratch.h"
 #include "util/comp_swapchain.h"
+
+struct comp_smoothing;
 #include "util/comp_high_level_scratch.h"
 
 #include "render/render_interface.h"
@@ -162,6 +164,12 @@ struct comp_compositor
 
 	//! If true, part of the compositor startup will be delayed until a session is started
 	bool deferred_surface;
+
+	//! Motion smoothing, NULL if not asked for or not possible, see comp_smoothing.h.
+	struct comp_smoothing *smoothing;
+
+	//! The app frame (see smoothing_layer_key) last handed to @ref smoothing.
+	int64_t smoothing_last_key;
 };
 
 
