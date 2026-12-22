@@ -505,7 +505,6 @@ run_scenario(struct ctx *c, struct comp_smoothing *cs, const struct scene *sc, u
 	struct comp_smoothing_frame f = {.view_count = 1};
 	f.views[0].post = (struct xrt_normalized_rect){0, 0, 1, 1};
 	f.views[0].fov = k_fov;
-	f.views[0].extent = (VkExtent2D){n, n};
 
 	// Old.
 	f.key = 1000 + (int64_t)(sc->speed * 100) + (compensate ? 1 : 0);
@@ -684,11 +683,10 @@ static void
 timing(struct ctx *c, uint32_t w, uint32_t h, uint32_t reduction)
 {
 	// App sized images with noise, two eyes, new content every time so nothing is cached.
-	struct comp_smoothing *cs = comp_smoothing_create(&c->vk, &c->shaders, reduction);
+	struct comp_smoothing *cs = comp_smoothing_create(&c->vk, &c->shaders, reduction, (VkExtent2D){w, h}, 2);
 	if (cs == NULL) {
 		return;
 	}
-	(void)h;
 	struct gpu_image img[2];
 	make_app_image(c, w, NULL, &img[0]);
 	make_app_image(c, w, NULL, &img[1]);
@@ -697,7 +695,6 @@ timing(struct ctx *c, uint32_t w, uint32_t h, uint32_t reduction)
 	for (int i = 0; i < 2; i++) {
 		f.views[i].post = (struct xrt_normalized_rect){0, 0, 1, 1};
 		f.views[i].fov = k_fov;
-		f.views[i].extent = (VkExtent2D){w, w};
 	}
 
 	const int frames = 100;
@@ -747,7 +744,7 @@ main(int argc, char **argv)
 		fprintf(stderr, "Vulkan init failed\n");
 		return 2;
 	}
-	struct comp_smoothing *cs = comp_smoothing_create(&c.vk, &c.shaders, 4);
+	struct comp_smoothing *cs = comp_smoothing_create(&c.vk, &c.shaders, 4, (VkExtent2D){n, n}, 1);
 	if (cs == NULL) {
 		fprintf(stderr, "motion smoothing not supported here\n");
 		return 3;

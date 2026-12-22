@@ -367,8 +367,11 @@ smoothing_layer_key(const struct comp_layer *layer)
 
 /*!
  * Before drawing: if there is a finished flow for the app frame that is about
- * to be shown again, hand it to the layer. Returns true if so, the fast path
- * can not be used then as it has no place for it.
+ * to be shown again, hand it to the layer.
+ *
+ * Returns true if there is a layer to smooth, flow or not: the fast path has
+ * no place for the flow, and switching between it and the layer squasher from
+ * one refresh to the next would make the sharpness flicker.
  */
 static bool
 smoothing_prepare(struct comp_compositor *c)
@@ -388,22 +391,27 @@ smoothing_prepare(struct comp_compositor *c)
 		struct comp_smoothing_stats st;
 		comp_smoothing_get_stats(c->smoothing, &st);
 		COMP_INFO(c,
-		          "Motion smoothing: %" PRIu64 " ticks, %" PRIu64 " extrapolated, %" PRIu64 " app frames, %" PRIu64
-		          " skipped, GPU per app frame: prep %.3f ms, flow %.3f ms, resolve %.3f ms, flow %.1f px mean %.1f px max, %.0f%% sure",
-		          c->smoothing_ticks, c->smoothing_extrapolated, c->smoothing_pushed, st.frames_dropped,
-		          (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6, (double)st.resolve_ns * 1e-6,
-		          (double)st.mean_flow_px, (double)st.max_flow_px, (double)st.confident * 100.0);
+		          "Motion smoothing: %" PRIu64 " ticks, %" PRIu64 " extrapolated (mean k %.2f), %" PRIu64 " app frames, %" PRIu64
+		          " skipped, GPU per app frame: prep %.3f ms, flow %.3f ms, resolve %.3f ms",
+		          c->smoothing_ticks, c->smoothing_extrapolated,
+		          c->smoothing_extrapolated ? c->smoothing_k_sum / (double)c->smoothing_extrapolated : 0.0,
+		          c->smoothing_pushed, st.frames_dropped,
+		          (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6, (double)st.resolve_ns * 1e-6);
+		if (st.confident > 0.0f) {
+			COMP_INFO(c, "Motion smoothing: flow %.1f px mean %.1f px max, %.0f%% sure",
+			          (double)st.mean_flow_px, (double)st.max_flow_px, (double)st.confident * 100.0);
+		}
 	}
 
 	struct comp_smoothing_flow flow;
 	if (!comp_smoothing_get(c->smoothing, smoothing_layer_key(layer), &flow)) {
-		return false;
+		return true;
 	}
 
 	// The app frame's interval and how long after the frame's time this one is shown.
 	const int64_t interval_ns = flow.time_ns - flow.prev_time_ns;
-	if (interval_ns < 2 * U_TIME_1MS_IN_NS || interval_ns > 80 * U_TIME_1MS_IN_NS) {
-		return false;
+	if (interval_ns < 2 * U_TIME_1MS_IN_NS || interval_ns > COMP_SMOOTHING_MAX_INTERVAL_NS) {
+		return true;
 	}
 	const int64_t display_ns = c->frame.waited.predicted_display_time_ns;
 	const float k = (float)(display_ns - flow.time_ns) / (float)interval_ns;
@@ -411,7 +419,7 @@ smoothing_prepare(struct comp_compositor *c)
 	// Fade out instead of following a stuck app forever.
 	float scale = k <= 1.0f ? k : 2.0f - k;
 	if (scale < 0.05f) {
-		return false;
+		return true;
 	}
 
 	for (uint32_t v = 0; v < 2; v++) {
@@ -419,6 +427,7 @@ smoothing_prepare(struct comp_compositor *c)
 	}
 	layer->smoothing.scale = scale;
 	c->smoothing_extrapolated++;
+	c->smoothing_k_sum += k;
 	return true;
 }
 
@@ -465,11 +474,26 @@ smoothing_push(struct comp_compositor *c)
 		set_post_transform_rect(&layer->data, &vd->sub.norm_rect, false, &out->post);
 		out->pose = vd->pose;
 		out->fov = vd->fov;
-		out->extent = (VkExtent2D){(uint32_t)vd->sub.rect.extent.w, (uint32_t)vd->sub.rect.extent.h};
 	}
 
 	if (comp_smoothing_push(c->smoothing, &frame)) {
 		c->smoothing_pushed++;
+		// The app may destroy its swapchains while the GPU still reads them.
+		for (uint32_t v = 0; v < 2; v++) {
+			xrt_swapchain_reference(&c->smoothing_held[v], comp_layer_get_swapchain(layer, v));
+		}
+	}
+}
+
+//! Let go of the app's swapchains once the GPU is done reading them.
+static void
+smoothing_release(struct comp_compositor *c)
+{
+	if (c->smoothing == NULL || !comp_smoothing_source_done(c->smoothing)) {
+		return;
+	}
+	for (uint32_t v = 0; v < 2; v++) {
+		xrt_swapchain_reference(&c->smoothing_held[v], NULL);
 	}
 }
 
@@ -505,6 +529,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	}
 
 	// Our own frame is on its way to the GPU, now spend a little time on the next one.
+	smoothing_release(c);
 	smoothing_push(c);
 
 	u_frame_times_widget_push_sample(&c->compositor_frame_times, os_monotonic_get_ns());
@@ -517,6 +542,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	COMP_SPEW(c, "LAYER_COMMIT finished drawing at %8.3fms", ns_to_ms(c->last_frame_time_ns));
 
 	// Now is a good point to garbage collect.
+	smoothing_release(c);
 	comp_swapchain_shared_garbage_collect(&c->base.cscs);
 
 	return XRT_SUCCESS;
@@ -596,6 +622,9 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	// Waits for the GPU, uses the device and the shaders.
 	comp_smoothing_destroy(&c->smoothing);
+	for (uint32_t v = 0; v < 2; v++) {
+		xrt_swapchain_reference(&c->smoothing_held[v], NULL);
+	}
 
 	// Destroy any Vulkan resources, even if not used.
 	chl_scratch_free_resources(&c->scratch, &c->nr);
@@ -1239,7 +1268,7 @@ compositor_init_render_resources(struct comp_compositor *c)
 			COMP_WARN(c, "Motion smoothing needs the compute compositor, it is off.");
 		} else {
 			// NULL, with a line logged, if the GPU can not do it.
-			c->smoothing = comp_smoothing_create(vk, &c->shaders, 4);
+			c->smoothing = comp_smoothing_create(vk, &c->shaders, 4, c->view_extents, 2);
 		}
 	}
 

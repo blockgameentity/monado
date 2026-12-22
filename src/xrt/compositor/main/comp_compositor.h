@@ -168,11 +168,17 @@ struct comp_compositor
 	//! Motion smoothing, NULL if not asked for or not possible, see comp_smoothing.h.
 	struct comp_smoothing *smoothing;
 
+	//! Swapchains @ref smoothing may still be reading.
+	struct xrt_swapchain *smoothing_held[2];
+
 	//! The app frame (see smoothing_layer_key) last handed to @ref smoothing.
 	int64_t smoothing_last_key;
 
 	//! Counters for the log line, ticks seen, ticks that were extrapolated, frames handed over.
 	uint64_t smoothing_ticks, smoothing_extrapolated, smoothing_pushed;
+
+	//! For the log line, how many app frame intervals the extrapolated ticks were out, summed.
+	double smoothing_k_sum;
 };
 
 

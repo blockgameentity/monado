@@ -87,7 +87,6 @@ struct comp_smoothing
 	uint32_t view_count;
 	VkExtent2D luma_extent;
 	VkExtent2D flow_extent;
-	bool sized;
 
 	struct view_resources v[COMP_SMOOTHING_MAX_VIEWS];
 
@@ -423,7 +422,6 @@ init_image_layouts(struct comp_smoothing *cs)
 	vk->vkBeginCommandBuffer(cmd, &bi);
 
 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-	VkClearColorValue zero = {{0, 0, 0, 0}};
 
 	struct image *all[64];
 	uint32_t n = 0;
@@ -443,7 +441,7 @@ init_image_layouts(struct comp_smoothing *cs)
 		VkImageMemoryBarrier b = {
 		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 		    .srcAccessMask = 0,
-		    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		    .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
 		    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 		    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -451,13 +449,8 @@ init_image_layouts(struct comp_smoothing *cs)
 		    .image = all[i]->image,
 		    .subresourceRange = range,
 		};
-		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
 		                         NULL, 0, NULL, 1, &b);
-	}
-
-	// Luma and the results start out as "nothing here", also keeps validation quiet.
-	for (uint32_t i = 0; i < n; i++) {
-		vk->vkCmdClearColorImage(cmd, all[i]->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
 	}
 
 	vk->vkEndCommandBuffer(cmd);
@@ -480,19 +473,19 @@ init_image_layouts(struct comp_smoothing *cs)
 }
 
 static VkResult
-size_and_create_images(struct comp_smoothing *cs, const struct comp_smoothing_frame *f)
+size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t view_count)
 {
 	struct vk_bundle *vk = cs->vk;
 	VkResult ret;
 
-	uint32_t w = f->views[0].extent.width / cs->reduction;
-	uint32_t h = f->views[0].extent.height / cs->reduction;
+	uint32_t w = extent.width / cs->reduction;
+	uint32_t h = extent.height / cs->reduction;
 	w = MAX(w / GRID * GRID, 32u);
 	h = MAX(h / GRID * GRID, 32u);
 
 	cs->luma_extent = (VkExtent2D){w, h};
 	cs->flow_extent = (VkExtent2D){w / GRID, h / GRID};
-	cs->view_count = f->view_count;
+	cs->view_count = view_count;
 
 	const VkImageUsageFlags luma_usage =
 	    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -567,7 +560,6 @@ size_and_create_images(struct comp_smoothing *cs, const struct comp_smoothing_fr
 		}
 	}
 
-	cs->sized = true;
 	VK_INFO(vk, "Motion smoothing: luma %ux%u, flow %ux%u, %u view(s)", cs->luma_extent.width,
 	        cs->luma_extent.height, cs->flow_extent.width, cs->flow_extent.height, cs->view_count);
 	return VK_SUCCESS;
@@ -634,9 +626,12 @@ record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma)
 	    .pSignalSemaphores = &cs->sem_b,
 	};
 	vk->vkResetFences(vk->device, 1, &cs->fence_b);
+	// Also the main queue's lock: others hold only that one around vkDeviceWaitIdle, which covers all queues.
+	vk_queue_lock(vk->main_queue);
 	vk_queue_lock(vk->optical_flow_queue);
 	ret = vk->vkQueueSubmit(vk->optical_flow_queue->queue, 1, &si, cs->fence_b);
 	vk_queue_unlock(vk->optical_flow_queue);
+	vk_queue_unlock(vk->main_queue);
 	VK_CHK_AND_RET(ret, "submit flow");
 
 	// Not ahead of the flow, a semaphore wait on the main queue would hold up the compositor.
@@ -686,7 +681,7 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 	for (uint32_t i = 0; i < cs->view_count; i++) {
 		struct view_resources *v = &cs->v[i];
 		set_out_layout(cs, v->out[slot].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-		               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+		               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
 		               VK_ACCESS_SHADER_WRITE_BIT);
 		// Result goes into this slot's image.
 		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest, v->bwd.int_view, v->out[slot].view);
@@ -887,9 +882,13 @@ comp_smoothing_supported(struct vk_bundle *vk)
 }
 
 struct comp_smoothing *
-comp_smoothing_create(struct vk_bundle *vk, const struct render_shaders *shaders, uint32_t reduction)
+comp_smoothing_create(struct vk_bundle *vk,
+                      const struct render_shaders *shaders,
+                      uint32_t reduction,
+                      VkExtent2D extent,
+                      uint32_t view_count)
 {
-	if (!comp_smoothing_supported(vk)) {
+	if (view_count == 0 || view_count > COMP_SMOOTHING_MAX_VIEWS || !comp_smoothing_supported(vk)) {
 		return NULL;
 	}
 
@@ -961,6 +960,11 @@ comp_smoothing_create(struct vk_bundle *vk, const struct render_shaders *shaders
 	ret = vk->vkCreateQueryPool(vk->device, &qi, NULL, &cs->qp_of);
 	VK_CHK_WITH_GOTO(ret, "vkCreateQueryPool", err);
 
+	ret = size_and_create_images(cs, extent, view_count);
+	if (ret != VK_SUCCESS) {
+		goto err;
+	}
+
 	os_mutex_init(&cs->res.lock);
 	os_thread_helper_init(&cs->thread);
 	os_thread_helper_start(&cs->thread, worker_run, cs);
@@ -988,7 +992,9 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 		os_mutex_destroy(&cs->res.lock);
 	}
 
+	vk_queue_lock(vk->main_queue);
 	vk->vkDeviceWaitIdle(vk->device);
+	vk_queue_unlock(vk->main_queue);
 
 	for (uint32_t i = 0; i < COMP_SMOOTHING_MAX_VIEWS; i++) {
 		struct view_resources *v = &cs->v[i];
@@ -1054,19 +1060,13 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 		return false;
 	}
 
-	if (!cs->sized) {
-		ret = size_and_create_images(cs, f);
-		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "Motion smoothing: could not create images, giving up.");
-			return false;
-		}
-	}
 	if (f->view_count != cs->view_count) {
 		return false;
 	}
 
-	const bool has_prev = cs->hist.valid;
-	const uint32_t cur_luma = has_prev ? 1 - cs->hist.luma_index : 0;
+	const int64_t gap_ns = f->time_ns - cs->hist.time_ns;
+	const bool has_prev = cs->hist.valid && gap_ns > 0 && gap_ns <= COMP_SMOOTHING_MAX_INTERVAL_NS;
+	const uint32_t cur_luma = cs->hist.valid ? 1 - cs->hist.luma_index : 0;
 
 	vk->vkResetCommandPool(vk->device, cs->pool_a, 0);
 	VkCommandBufferBeginInfo bi = {
@@ -1197,6 +1197,12 @@ comp_smoothing_get(struct comp_smoothing *cs, int64_t key, struct comp_smoothing
 	return ret;
 }
 
+bool
+comp_smoothing_source_done(struct comp_smoothing *cs)
+{
+	return cs->vk->vkGetFenceStatus(cs->vk->device, cs->fence_a) != VK_NOT_READY;
+}
+
 void
 comp_smoothing_wait_idle(struct comp_smoothing *cs)
 {
@@ -1245,7 +1251,11 @@ comp_smoothing_supported(struct vk_bundle *vk)
 }
 
 struct comp_smoothing *
-comp_smoothing_create(struct vk_bundle *vk, const struct render_shaders *shaders, uint32_t reduction)
+comp_smoothing_create(struct vk_bundle *vk,
+                      const struct render_shaders *shaders,
+                      uint32_t reduction,
+                      VkExtent2D extent,
+                      uint32_t view_count)
 {
 	comp_smoothing_supported(vk);
 	return NULL;
@@ -1265,6 +1275,12 @@ bool
 comp_smoothing_get(struct comp_smoothing *cs, int64_t key, struct comp_smoothing_flow *out_flow)
 {
 	return false;
+}
+
+bool
+comp_smoothing_source_done(struct comp_smoothing *cs)
+{
+	return true;
 }
 
 void

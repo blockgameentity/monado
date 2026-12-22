@@ -39,18 +39,19 @@ struct comp_smoothing;
 
 #define COMP_SMOOTHING_MAX_VIEWS 2
 
+//! App frames further apart than this are not compared, nor extrapolated.
+#define COMP_SMOOTHING_MAX_INTERVAL_NS (80 * 1000 * 1000)
+
 //! What comp_smoothing_push needs to know about one eye of the app frame.
 struct comp_smoothing_view
 {
-	//! 2D view of the app's colour image, must stay valid until the work is done (about a frame).
+	//! 2D view of the app's colour image, must stay valid until comp_smoothing_source_done.
 	VkImageView color;
 	//! The sub image rect after the y flip, like ubo post_transforms in layer.comp.
 	struct xrt_normalized_rect post;
 	//! Pose and fov the app rendered this eye with.
 	struct xrt_pose pose;
 	struct xrt_fov fov;
-	//! Size of the sub image in pixels, only used the first time to pick sizes.
-	VkExtent2D extent;
 };
 
 //! One app frame.
@@ -99,14 +100,19 @@ bool
 comp_smoothing_supported(struct vk_bundle *vk);
 
 /*!
- * Creates the machinery, sizes are picked from the first frame.
+ * Creates the machinery and all images, so that nothing slow happens later.
  *
  * @param reduction How many times smaller than the app image the flow is
  *                  computed, 4 is a good start.
+ * @param extent The size of an eye that @p reduction applies to.
  * @return NULL if not possible, a line has been logged.
  */
 struct comp_smoothing *
-comp_smoothing_create(struct vk_bundle *vk, const struct render_shaders *shaders, uint32_t reduction);
+comp_smoothing_create(struct vk_bundle *vk,
+                      const struct render_shaders *shaders,
+                      uint32_t reduction,
+                      VkExtent2D extent,
+                      uint32_t view_count);
 
 void
 comp_smoothing_destroy(struct comp_smoothing **cs_ptr);
@@ -130,6 +136,12 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
  */
 bool
 comp_smoothing_get(struct comp_smoothing *cs, int64_t key, struct comp_smoothing_flow *out_flow);
+
+/*!
+ * Has the GPU finished reading the images of the last push? Does not block.
+ */
+bool
+comp_smoothing_source_done(struct comp_smoothing *cs);
 
 /*!
  * Block until all pushed frames are finished, for tests.
