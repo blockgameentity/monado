@@ -20,42 +20,53 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include <time.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #include "shader_vert.h"
 #include "shader_frag.h"
 
+// What else the machine was doing, so results from different days can be judged.
+struct Load {
+    double busy = 0, total = 0;  // jiffies over all CPUs
+    double own = 0;              // this process, ms
+    double stall = 0;            // PSI: us during which some task waited for a CPU
+    double at = 0;               // ms
+    double avg1 = 0;
+};
+
 static std::atomic<bool> g_stop{false};
 static void on_sig(int) { g_stop = true; }
 
-static double now_ms() {
+static double clock_ms(clockid_t c) {
     timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(c, &ts);
     return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
 }
+static double now_ms() { return clock_ms(CLOCK_MONOTONIC); }
 
 #define XR(x) do { XrResult r_ = (x); if (XR_FAILED(r_)) { fprintf(stderr, "%s:%d %s failed: %d\n", __FILE__, __LINE__, #x, (int)r_); exit(2); } } while (0)
 #define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s:%d %s failed: %d\n", __FILE__, __LINE__, #x, (int)r_); exit(2); } } while (0)
 
 struct Opts {
-    double cpu_ms = 8, cpu_sd = 1, gpu_ms = 4, scale = 1.0, duration = 20, warmup = 3;
+    double cpu_ms = 8, cpu_sd = 1, gpu_ms = 4, scale = 1.0, duration = 20, warmup = 5;
     int workers = 0;
     double worker_duty = 1.0;
     std::string csv, label;
-    bool quiet = false;
+    bool wall = false;  // --cpu-wall
 };
 
 static void usage() {
     puts("vrbench [options]\n"
          "  --cpu-ms F      mean main-thread CPU time per frame (default 8)\n"
+         "  --cpu-wall      count wall time instead: preemption then costs nothing\n"
          "  --cpu-sd F      standard deviation of it (default 1)\n"
          "  --gpu-ms F      target GPU time per frame, 0 = no load (default 4)\n"
          "  --workers N     busy worker threads (default 0)\n"
          "  --worker-duty F fraction of each ms the workers spin, 0..1 (default 1)\n"
          "  --scale F       swapchain size relative to the runtime's recommendation (default 1)\n"
          "  --duration S    seconds to run (default 20)\n"
-         "  --warmup S      seconds ignored in the statistics (default 3)\n"
+         "  --warmup S      seconds ignored in the statistics (default 5)\n"
          "  --csv FILE      per-frame timings\n"
          "  --label TEXT    name printed with the result");
 }
@@ -67,6 +78,7 @@ static Opts parse(int argc, char** argv) {
         auto next = [&]() -> const char* { if (i + 1 >= argc) { usage(); exit(1); } return argv[++i]; };
         if (a == "--cpu-ms") o.cpu_ms = atof(next());
         else if (a == "--cpu-sd") o.cpu_sd = atof(next());
+        else if (a == "--cpu-wall") o.wall = true;
         else if (a == "--gpu-ms") o.gpu_ms = atof(next());
         else if (a == "--workers") o.workers = atoi(next());
         else if (a == "--worker-duty") o.worker_duty = atof(next());
@@ -91,6 +103,29 @@ struct Rec {
     double period = 0;     // predictedDisplayPeriod
     double interval = NAN; // since the previous wake
 };
+
+static Load read_load() {
+    Load l;
+    if (FILE* f = fopen("/proc/stat", "r")) {
+        double v[8] = {};  // user nice system idle iowait irq softirq steal
+        if (fscanf(f, "cpu %lf %lf %lf %lf %lf %lf %lf %lf", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7) == 8) {
+            for (double x : v) l.total += x;
+            l.busy = l.total - v[3] - v[4];
+        }
+        fclose(f);
+    }
+    if (FILE* f = fopen("/proc/pressure/cpu", "r")) {
+        if (fscanf(f, "some avg10=%*f avg60=%*f avg300=%*f total=%lf", &l.stall) != 1) l.stall = 0;
+        fclose(f);
+    }
+    if (FILE* f = fopen("/proc/loadavg", "r")) {
+        if (fscanf(f, "%lf", &l.avg1) != 1) l.avg1 = 0;
+        fclose(f);
+    }
+    l.own = clock_ms(CLOCK_PROCESS_CPUTIME_ID);
+    l.at = now_ms();
+    return l;
+}
 
 static double pct(std::vector<double> v, double p) {
     if (v.empty()) return NAN;
@@ -351,8 +386,10 @@ int main(int argc, char** argv) {
         slot_busy[s] = false;
         if (opt.gpu_ms > 0 && g > 0.01) {
             // steer the burn so total GPU time lands on the target
-            double want_it = burn * opt.gpu_ms / g;
-            burn = std::max(1.0, burn + 0.25 * (want_it - burn));
+            // small, clamped steps: measurements are 3-4 frames old and the first ones
+            // (clocks still low) would otherwise make the load overshoot by seconds
+            double ratio = std::min(1.25, std::max(0.8, opt.gpu_ms / g));
+            burn = std::max(1.0, burn * (1.0 + 0.2 * (ratio - 1.0)));
         }
     };
 
@@ -379,6 +416,7 @@ int main(int argc, char** argv) {
     double t_start = 0, prev_wake = NAN, req_exit_at = 0;
     long frame_no = 0;
     XrTime last_period = 0;
+    Load load0, load1;  // at the ends of the measured window
 
     while (!quit) {
         XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
@@ -406,7 +444,9 @@ int main(int argc, char** argv) {
         if (!running) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
 
         double elapsed = (now_ms() - t_start) * 1e-3;
+        if (!load0.at && elapsed >= opt.warmup) load0 = read_load();
         if (!exiting && (g_stop || elapsed >= opt.duration)) {
+            load1 = read_load();
             xrRequestExitSession(sess);
             exiting = true;
             req_exit_at = now_ms();
@@ -428,7 +468,13 @@ int main(int argc, char** argv) {
 
         // the "game": simulation work on the main thread
         double target = std::max(0.1, nd(rng));
-        while (now_ms() - t1 < target) {}
+        // CPU time of this thread, so a preempted frame takes longer, as a game's would.
+        // The inner loop keeps the clock syscall from being most of the work.
+        clockid_t clk = opt.wall ? CLOCK_MONOTONIC : CLOCK_THREAD_CPUTIME_ID;
+        double c0 = clock_ms(clk);
+        volatile double x = 1;
+        while (clock_ms(clk) - c0 < target)
+            for (int i = 0; i < 1000; i++) x = x * 1.0000001 + 1e-9;
         double t2 = now_ms();
         r.cpu = t2 - t1;
 
@@ -581,7 +627,7 @@ int main(int argc, char** argv) {
            span, span > 0 ? frames / span : 0);
     line("frame interval ms", iv);
     line("xrWaitFrame block ms", wt);
-    line("cpu burn ms", cp);
+    line(opt.wall ? "cpu burn (wall) ms" : "cpu burn (elapsed) ms", cp);
     line("draw submit ms", dr);
     line("gpu ms", gp);
     line("xrEndFrame ms", en);
@@ -589,5 +635,16 @@ int main(int argc, char** argv) {
     printf("  missed (interval > 1.5 periods): %ld of %ld = %.2f%%", missed, frames, frames ? 100.0 * missed / frames : 0);
     if (!mg.empty()) printf("   submitted after predicted display time: %ld", late);
     printf("\n");
+    if (load0.at && load1.total > load0.total) {
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        double wall = load1.at - load0.at;
+        printf("  load: all CPUs %.0f%% busy (vrbench itself %.0f%%), some task waiting for a CPU %.1f%% of the time, "
+               "loadavg %.1f -> %.1f\n",
+               100.0 * (load1.busy - load0.busy) / (load1.total - load0.total),
+               100.0 * (load1.own - load0.own) / (wall * cpus), (load1.stall - load0.stall) / (wall * 10.0),
+               load0.avg1, load1.avg1);
+    } else {
+        printf("  load: not measured (ended before the warmup was over)\n");
+    }
     return 0;
 }

@@ -111,7 +111,7 @@ def records(f, chunk=1 << 20):
         data = f.read(chunk)
         if not data:
             return
-        buf = buf[pos:] + data if buf else data
+        buf += data
         pos = 0
         n = len(buf)
         while pos < n:
@@ -176,6 +176,8 @@ def main():
     c_stut = []
     n_rec = 0
     t_last = 0.0
+    gpu = {}                        # compositor frame id -> (start, end) waiting for its frame
+    last_per = 0
 
     def rel(ns):
         return (ns - t0) * 1e-9
@@ -185,107 +187,116 @@ def main():
             with open(path, "rb") as f:
                 yield from records(f)
 
-    if True:
-        for tag, d in all_records():
-            n_rec += 1
-            if tag == 2:                                    # session frame
-                if d.get(14):
-                    s = sessions.setdefault(d.get(1, 0), Session(d.get(1, 0)))
-                    s.discarded += 1
-                    continue
-                woke = d.get(10, 0)
-                if not woke:
-                    continue
-                if t0 is None:
-                    t0 = woke
-                t = rel(woke)
-                if t < a.t_from:
-                    continue
-                if t > a.t_to:
-                    break
-                t_last = max(t_last, t)
-                sid = d.get(1, 0)
-                s = sessions.get(sid)
-                if s is None:
-                    s = sessions[sid] = Session(sid)
-                begin, deliv, done, disp = d.get(11, 0), d.get(12, 0), d.get(13, 0), d.get(6, 0)
-                per = d.get(7, 0)
-                s.frames += 1
-                if s.first_t is None:
-                    s.first_t = t
-                s.last_t = t
-                if per:
-                    s.period.append(per) if len(s.period) < 1001 else None
-                if begin:
-                    s.h["wake_begin"].add((begin - woke) * MS)
-                if begin and deliv:
-                    s.h["app"].add((deliv - begin) * MS)
-                if deliv and done:
-                    s.h["gpu_tail"].add((done - deliv) * MS)
-                if done:
-                    s.h["total"].add((done - woke) * MS)
-                    if disp:
-                        s.h["deliv_done_vs_disp"].add((done - disp) * MS)
-                if deliv:
-                    if s.prev_deliv:
-                        s.h["app_int"].add((deliv - s.prev_deliv) * MS)
-                    s.prev_deliv = deliv
+    for tag, d in all_records():
+        n_rec += 1
+        if tag == 2:                                    # session frame
+            if d.get(14):
+                s = sessions.setdefault(d.get(1, 0), Session(d.get(1, 0)))
+                s.discarded += 1
+                continue
+            woke = d.get(10, 0)
+            if not woke:
+                continue
+            if t0 is None:
+                t0 = woke
+            t = rel(woke)
+            if t < a.t_from:
+                continue
+            if t > a.t_to:
+                break
+            t_last = max(t_last, t)
+            sid = d.get(1, 0)
+            s = sessions.get(sid)
+            if s is None:
+                s = sessions[sid] = Session(sid)
+            begin, deliv, done, disp = d.get(11, 0), d.get(12, 0), d.get(13, 0), d.get(6, 0)
+            per = d.get(7, 0)
+            last_per = per or last_per
+            s.frames += 1
+            if s.first_t is None:
+                s.first_t = t
+            s.last_t = t
+            if per and len(s.period) < 1001:
+                s.period.append(per)
+            if begin:
+                s.h["wake_begin"].add((begin - woke) * MS)
+            if begin and deliv:
+                s.h["app"].add((deliv - begin) * MS)
+            if deliv and done:
+                s.h["gpu_tail"].add((done - deliv) * MS)
+            if done:
+                s.h["total"].add((done - woke) * MS)
                 if disp:
-                    if s.prev_disp:
-                        gap = (disp - s.prev_disp) * MS
-                        s.h["disp_int"].add(gap)
-                        if per and gap > 1.5 * per * MS:
-                            s.missed_disp += 1
-                            item = (gap, t, int(round(gap / (per * MS))) - 1)
-                            if len(s.stutters) < a.top:
-                                heapq.heappush(s.stutters, item)
-                            elif item > s.stutters[0]:
-                                heapq.heapreplace(s.stutters, item)
-                    s.prev_disp = disp
-                s.pending[d.get(2, 0)] = 0
-                s.retire(256)
-            elif tag == 3:                                  # app frame used by compositor
-                s = sessions.get(d.get(1, 0))
-                if s is not None:
-                    fid = d.get(2, 0)
-                    if fid in s.pending:
-                        s.pending[fid] += 1
-            elif tag == 4:                                  # compositor frame
-                sysf[d.get(1, 0)] = (d.get(4, 0), d.get(5, 0), d.get(3, 0))
-                if len(sysf) > 600:
-                    del sysf[next(iter(sysf))]
-            elif tag == 5:                                  # compositor GPU work
-                fr = sysf.pop(d.get(1, 0), None)
-                if fr is None or not d.get(3) or not fr[0]:
-                    continue
-                if t0 is None:
-                    t0 = fr[1] or fr[0]
-                t = rel(fr[0])
-                if t < a.t_from:
-                    continue
-                if t > a.t_to:
-                    break
-                t_last = max(t_last, t)
-                desired, wake, per = fr
-                c_frames += 1
-                if per:
-                    c_period.add(per * MS)
-                c_gpu.add((d[3] - d[2]) * MS)
-                if wake:
-                    c_start.add((d[2] - wake) * MS)
-                c_slack.add((desired - d[3]) * MS)
-                if d[3] > desired:
-                    c_late += 1
-                if c_prev:
-                    gap = (desired - c_prev) * MS
-                    c_int.add(gap)
+                    s.h["deliv_done_vs_disp"].add((done - disp) * MS)
+            if deliv:
+                if s.prev_deliv:
+                    s.h["app_int"].add((deliv - s.prev_deliv) * MS)
+                s.prev_deliv = deliv
+            if disp:
+                if s.prev_disp:
+                    gap = (disp - s.prev_disp) * MS
+                    s.h["disp_int"].add(gap)
                     if per and gap > 1.5 * per * MS:
+                        s.missed_disp += 1
                         item = (gap, t, int(round(gap / (per * MS))) - 1)
-                        if len(c_stut) < a.top:
-                            heapq.heappush(c_stut, item)
-                        elif item > c_stut[0]:
-                            heapq.heapreplace(c_stut, item)
-                c_prev = desired
+                        if len(s.stutters) < a.top:
+                            heapq.heappush(s.stutters, item)
+                        elif item > s.stutters[0]:
+                            heapq.heapreplace(s.stutters, item)
+                s.prev_disp = disp
+            s.pending[d.get(2, 0)] = 0
+            s.retire(256)
+        elif tag == 3:                                  # app frame used by compositor
+            s = sessions.get(d.get(1, 0))
+            if s is not None:
+                fid = d.get(2, 0)
+                if fid in s.pending:
+                    s.pending[fid] += 1
+        elif tag in (4, 5, 6):
+            # A compositor frame is two records, in either order: the frame itself
+            # (4 from the "fake" pacer, 6 from the display-timing one) and its GPU work (5).
+            fid = d.get(1, 0)
+            if tag == 5:
+                gpu[fid] = (d.get(2, 0), d.get(3, 0))
+            elif tag == 4:
+                sysf[fid] = (d.get(4, 0), d.get(5, 0), d.get(3, 0))
+            else:
+                sysf[fid] = (d.get(11, 0), d.get(7, 0), 0)
+            for q in (sysf, gpu):
+                if len(q) > 600:
+                    del q[next(iter(q))]
+            if fid not in sysf or fid not in gpu:
+                continue
+            desired, wake, per = sysf.pop(fid)
+            gstart, gend = gpu.pop(fid)
+            per = per or last_per
+            if not gend or not desired:
+                continue
+            if t0 is None:
+                t0 = wake or desired
+            t = rel(desired)
+            if t < a.t_from or t > a.t_to:
+                continue
+            t_last = max(t_last, t)
+            c_frames += 1
+            if per:
+                c_period.add(per * MS)
+            c_gpu.add((gend - gstart) * MS)
+            if wake:
+                c_start.add((gstart - wake) * MS)
+            c_slack.add((desired - gend) * MS)
+            if gend > desired:
+                c_late += 1
+            if c_prev:
+                gap = (desired - c_prev) * MS
+                c_int.add(gap)
+                if per and gap > 1.5 * per * MS:
+                    item = (gap, t, int(round(gap / (per * MS))) - 1)
+                    if len(c_stut) < a.top:
+                        heapq.heappush(c_stut, item)
+                    elif item > c_stut[0]:
+                        heapq.heapreplace(c_stut, item)
+            c_prev = desired
 
     print("vr-report %s: %d records, %.1f s analysed (first %.0f s skipped)" % (" + ".join(a.file), n_rec, t_last, a.t_from))
     print()
@@ -299,13 +310,13 @@ def main():
         print(c_start.line("wake -> GPU start"))
         print(c_int.line("target interval"))
     else:
-        print("  no compositor GPU records (this Monado build does not write them)")
+        print("  no compositor GPU records")
     shown_any = False
     for s in sorted(sessions.values(), key=lambda x: -x.frames):
         if s.frames < a.min_frames:
             continue
         shown_any = True
-        s.retire(8)
+        s.retire(1)
         dur = (s.last_t - s.first_t) or 1e-9
         per = sorted(s.period)[len(s.period) // 2] * MS if s.period else 0
         print()
