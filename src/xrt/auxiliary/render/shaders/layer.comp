@@ -448,7 +448,8 @@ vec4 do_projection_uv(vec2 view_uv, uint layer, out vec2 out_uv, out bool covere
 	vec2 sample_uv = view_uv;
 	if (LAYER.image_info.flow_image_index != 0xFFFFFFFFu) {
 		vec3 flow = texture(source[LAYER.image_info.flow_image_index], view_uv).xyz;
-		sample_uv = view_uv + LAYER.image_info.flow_scale * flow.z * flow.xy;
+		// Stay inside this view, the image can hold both eyes side by side.
+		sample_uv = clamp(view_uv + LAYER.image_info.flow_scale * flow.z * flow.xy, 0.0, 1.0);
 	}
 
 	// Output view space coordinates, before subimage. Inset layer blend
