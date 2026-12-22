@@ -301,7 +301,8 @@ is_behind(const struct pacing_app *pa)
 {
 	int64_t display_period_ns = display_period(pa);
 
-	return debug_get_bool_option_use_min_frame_period() &&               //
+	return display_period_ns > 0 && // Not known before the first pa_info.
+	       debug_get_bool_option_use_min_frame_period() &&               //
 	       pa->app.cpu_time_ns + pa->app.draw_time_ns > display_period_ns && //
 	       pa->loop_ns > display_period_ns;
 }
