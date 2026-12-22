@@ -842,16 +842,16 @@ check_gate(void)
 	} while (0)
 
 	comp_smoothing_gate_init(&g);
-	CHECK(gate_run(&g, &key, "N", 1000) == 0);                  // Full rate.
+	CHECK(gate_run(&g, &key, "N", 1000) == 0);                      // Full rate.
 	CHECK(gate_run(&g, &key, "RNNNNNNNNNNNNNNNNNNNNNNN", 20) == 0); // Lone misses.
-	CHECK(gate_run(&g, &key, "RRRRRRRRRR", 1) == 0);            // One long hitch.
+	CHECK(gate_run(&g, &key, "RRRRRRRRRR", 1) == 0);                // One long hitch.
 	CHECK(gate_run(&g, &key, "N", 100) == 0);
-	CHECK(gate_run(&g, &key, "NR", 2) == 1);                    // Half rate: on at the second miss.
-	CHECK(gate_run(&g, &key, "NR", 100) == 200);                // Stays on.
-	CHECK(gate_run(&g, &key, "NNNNNNNNNR", 20) == 200);         // As does 90% of frames on time.
+	CHECK(gate_run(&g, &key, "NR", 2) == 1);            // Half rate: on at the second miss.
+	CHECK(gate_run(&g, &key, "NR", 100) == 200);        // Stays on.
+	CHECK(gate_run(&g, &key, "NNNNNNNNNR", 20) == 200); // As does 90% of frames on time.
 	CHECK(gate_run(&g, &key, "N", COMP_SMOOTHING_RELEASE_QUIET - 1) == COMP_SMOOTHING_RELEASE_QUIET - 1);
-	CHECK(gate_run(&g, &key, "N", 500) == 0);                   // Released.
-	CHECK(gate_run(&g, &key, "R", 1) == 0);                     // The first miss again does nothing.
+	CHECK(gate_run(&g, &key, "N", 500) == 0); // Released.
+	CHECK(gate_run(&g, &key, "R", 1) == 0);   // The first miss again does nothing.
 
 #undef CHECK
 	printf("gate: %s\n", fails ? "FAILED" : "ok");

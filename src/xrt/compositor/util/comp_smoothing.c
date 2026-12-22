@@ -367,12 +367,9 @@ create_pipelines(struct comp_smoothing *cs, const struct render_shaders *shaders
 		float fb_error;
 		VkBool32 dilate;
 		int32_t radius;
-	} rv = {debug_get_float_option_smoothing_flow_unit(),
-	        GRID,
-	        48.0f,
-	        debug_get_float_option_smoothing_fb_error(),
-	        VK_FALSE,
-	        (int32_t)debug_get_num_option_smoothing_dilate()};
+	} rv = {
+	    debug_get_float_option_smoothing_flow_unit(), GRID,     48.0f,
+	    debug_get_float_option_smoothing_fb_error(),  VK_FALSE, (int32_t)debug_get_num_option_smoothing_dilate()};
 	VkSpecializationMapEntry rv_map[6] = {
 	    {0, offsetof(__typeof__(rv), unit), sizeof(float)},
 	    {1, offsetof(__typeof__(rv), grid), sizeof(int32_t)},
@@ -446,11 +443,8 @@ write_ds(struct comp_smoothing *cs,
 
 //! The set of one of the two resolve passes, see smooth_resolve.comp.
 static void
-write_resolve_ds(struct comp_smoothing *cs,
-                 struct view_resources *v,
-                 VkDescriptorSet ds,
-                 uint32_t cur_luma,
-                 VkImageView storage)
+write_resolve_ds(
+    struct comp_smoothing *cs, struct view_resources *v, VkDescriptorSet ds, uint32_t cur_luma, VkImageView storage)
 {
 	struct vk_bundle *vk = cs->vk;
 
@@ -650,7 +644,7 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 		}
 
 		VkDescriptorSetLayout layouts[SETS] = {cs->ds_layout, cs->ds_layout, cs->ds_layout, cs->ds_layout,
-		                                      cs->ds_layout};
+		                                       cs->ds_layout};
 		VkDescriptorSet sets[SETS];
 		VkDescriptorSetAllocateInfo ai = {
 		    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
