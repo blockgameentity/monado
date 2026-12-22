@@ -23,8 +23,50 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ *
+ * The gate, plain logic.
+ *
+ */
+
+void
+comp_smoothing_gate_init(struct comp_smoothing_gate *gate)
+{
+	*gate = (struct comp_smoothing_gate){.since_miss = UINT32_MAX};
+}
+
+bool
+comp_smoothing_gate_tick(struct comp_smoothing_gate *gate, int64_t key)
+{
+	const bool repeat = key == gate->last_key;
+	const bool miss = repeat && !gate->repeating;
+	gate->last_key = key;
+	gate->repeating = repeat;
+
+	if (gate->since_miss < UINT32_MAX) {
+		gate->since_miss++;
+	}
+	gate->quiet = repeat ? 0 : gate->quiet + 1;
+
+	if (miss) {
+		if (gate->since_miss <= COMP_SMOOTHING_ENGAGE_WINDOW) {
+			gate->engaged = true;
+		}
+		gate->since_miss = 0;
+	}
+
+	if (gate->engaged && gate->quiet >= COMP_SMOOTHING_RELEASE_QUIET) {
+		gate->engaged = false;
+		gate->since_miss = UINT32_MAX;
+	}
+
+	return gate->engaged;
+}
+
 #ifdef VK_NV_optical_flow
 
+DEBUG_GET_ONCE_BOOL_OPTION(smoothing_always, "XRT_SMOOTHING_ALWAYS", false)
+DEBUG_GET_ONCE_NUM_OPTION(smoothing_hints, "XRT_SMOOTHING_HINTS", 0)
 DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_flow_unit, "XRT_SMOOTHING_FLOW_UNIT", 1.0f / 32.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(smoothing_debug_stats, "XRT_SMOOTHING_DEBUG_STATS", false)
 DEBUG_GET_ONCE_NUM_OPTION(smoothing_perf, "XRT_SMOOTHING_PERF", 1)
@@ -113,6 +155,11 @@ struct comp_smoothing
 	//! The image a push is made of, the thing the next push flows against.
 	struct history hist;
 
+	//! When to work at all, only touched by the compositor thread.
+	struct comp_smoothing_gate gate;
+	//! The flow engine's hints are from frames long gone.
+	bool stale_hints;
+
 	//! Worker thread and the one job it works on.
 	struct os_thread_helper thread;
 	struct
@@ -120,6 +167,7 @@ struct comp_smoothing
 		bool pending;
 		bool busy;
 		bool has_prev;
+		bool no_hints;
 		uint32_t cur_luma;
 		int64_t key;
 		int64_t time_ns;
@@ -578,7 +626,7 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
  */
 
 static VkResult
-record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma)
+record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma, bool no_hints)
 {
 	struct vk_bundle *vk = cs->vk;
 	VkResult ret;
@@ -611,7 +659,7 @@ record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma)
 	for (uint32_t i = 0; i < cs->view_count; i++) {
 		VkOpticalFlowExecuteInfoNV ei = {
 		    .sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_EXECUTE_INFO_NV,
-		    .flags = 0,
+		    .flags = no_hints ? VK_OPTICAL_FLOW_EXECUTE_DISABLE_TEMPORAL_HINTS_BIT_NV : 0,
 		    .regionCount = 0,
 		};
 		vk->vkCmdOpticalFlowExecuteNV(cs->cmd_b, cs->v[i].session, &ei);
@@ -797,6 +845,7 @@ worker_run(void *ptr)
 		}
 		cs->job.pending = false;
 		bool has_prev = cs->job.has_prev;
+		bool no_hints = cs->job.no_hints;
 		uint32_t cur_luma = cs->job.cur_luma;
 		int64_t key = cs->job.key;
 		int64_t time_ns = cs->job.time_ns;
@@ -808,7 +857,7 @@ worker_run(void *ptr)
 		struct comp_smoothing_stats stats = {0};
 		uint32_t slot = 0;
 		if (ok && has_prev) {
-			ok = record_and_submit_flow(cs, cur_luma) == VK_SUCCESS;
+			ok = record_and_submit_flow(cs, cur_luma, no_hints) == VK_SUCCESS;
 
 			if (ok) {
 				os_mutex_lock(&cs->res.lock);
@@ -903,6 +952,8 @@ comp_smoothing_create(struct vk_bundle *vk,
 	cs->reduction = reduction > 0 ? reduction : 4;
 	cs->debug_stats = debug_get_bool_option_smoothing_debug_stats();
 	cs->res.recent[0] = cs->res.recent[1] = cs->res.last_given = SLOTS; // None.
+	cs->stale_hints = true;
+	comp_smoothing_gate_init(&cs->gate);
 
 	VkPhysicalDeviceProperties props;
 	vk->vkGetPhysicalDeviceProperties(vk->physical_device, &props);
@@ -1046,6 +1097,28 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 }
 
 bool
+comp_smoothing_tick(struct comp_smoothing *cs, int64_t key)
+{
+	const bool was = cs->gate.engaged;
+	const bool engaged = comp_smoothing_gate_tick(&cs->gate, key) || debug_get_bool_option_smoothing_always();
+	if (was && !engaged) {
+		comp_smoothing_reset(cs);
+	}
+	return engaged;
+}
+
+void
+comp_smoothing_reset(struct comp_smoothing *cs)
+{
+	cs->hist.valid = false;
+	cs->stale_hints = true;
+
+	os_mutex_lock(&cs->res.lock);
+	cs->res.valid = false;
+	os_mutex_unlock(&cs->res.lock);
+}
+
+bool
 comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame *f)
 {
 	struct vk_bundle *vk = cs->vk;
@@ -1168,6 +1241,9 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 	cs->job.pending = true;
 	cs->job.busy = true;
 	cs->job.has_prev = has_prev;
+	const long hints = debug_get_num_option_smoothing_hints();
+	cs->job.no_hints = hints == 1 || (hints == 0 && cs->stale_hints);
+	cs->stale_hints = !has_prev;
 	cs->job.cur_luma = cur_luma;
 	cs->job.key = f->key;
 	cs->job.time_ns = f->time_ns;
@@ -1270,6 +1346,16 @@ comp_smoothing_create(struct vk_bundle *vk,
 
 void
 comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
+{}
+
+bool
+comp_smoothing_tick(struct comp_smoothing *cs, int64_t key)
+{
+	return false;
+}
+
+void
+comp_smoothing_reset(struct comp_smoothing *cs)
 {}
 
 bool

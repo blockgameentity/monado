@@ -93,6 +93,38 @@ struct comp_smoothing_stats
 };
 
 /*!
+ * Decides when the work is worth it: only an app that misses refreshes again and
+ * again gets extrapolated, at full rate nothing is computed. One miss on its
+ * own does not engage it: in two game recordings lone misses were at most 2% of
+ * the repeated refreshes, and covering them would need flow for every frame.
+ */
+struct comp_smoothing_gate
+{
+	int64_t last_key;
+	bool repeating;
+	bool engaged;
+	//! Refreshes since the last miss started, saturates.
+	uint32_t since_miss;
+	//! Refreshes in a row that showed a new frame.
+	uint32_t quiet;
+};
+
+//! A second miss this many refreshes (0.2 s at 90 Hz) after the first engages.
+#define COMP_SMOOTHING_ENGAGE_WINDOW 18
+//! Refreshes in a row without a miss that release it again, 1 s at 90 Hz.
+#define COMP_SMOOTHING_RELEASE_QUIET 90
+
+void
+comp_smoothing_gate_init(struct comp_smoothing_gate *gate);
+
+/*!
+ * Call once per refresh with the key of the app frame about to be shown,
+ * returns whether to be engaged.
+ */
+bool
+comp_smoothing_gate_tick(struct comp_smoothing_gate *gate, int64_t key);
+
+/*!
  * Is everything there to do this on @p vk: the extension, its feature and
  * queue, and timestamps. Logs one line if not.
  */
@@ -116,6 +148,20 @@ comp_smoothing_create(struct vk_bundle *vk,
 
 void
 comp_smoothing_destroy(struct comp_smoothing **cs_ptr);
+
+/*!
+ * Once per refresh from the compositor thread, with the key of the app frame
+ * about to be shown. Returns false while there is nothing to do, then neither
+ * push nor get need to be called and the history is dropped.
+ */
+bool
+comp_smoothing_tick(struct comp_smoothing *cs, int64_t key);
+
+/*!
+ * Forget the previous frame, the next push starts over.
+ */
+void
+comp_smoothing_reset(struct comp_smoothing *cs);
 
 /*!
  * Call from the compositor thread, after its own work for this frame has

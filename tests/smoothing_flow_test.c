@@ -12,10 +12,17 @@
  *  - the picture the compositor would show half a frame later, with and
  *    without the flow, against that picture rendered directly
  *
- * Also prints the GPU time of each stage on app sized images.
+ * Also prints the GPU time of each stage on app sized images, and checks the
+ * logic that decides when to run at all.
+ *
+ * With "run DIR" it instead runs the frames listed in DIR/list through
+ * comp_smoothing and writes the flow of each next to it, for
+ * tests/smoothing_scenes.py which has the larger set of scenes.
  *
  * Build: cmake --build bld --target smoothing_flow_test
  * Run: smoothing_flow_test [eye size in pixels, default 1600]
+ *      smoothing_flow_test run DIR
+ *      smoothing_flow_test timing WIDTH HEIGHT
  */
 
 #include "xrt/xrt_config_have.h"
@@ -312,10 +319,10 @@ barrier(struct ctx *c, VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkI
 
 //! An app like image, sampled, filled from rgba (or left undefined content if NULL).
 static void
-make_app_image(struct ctx *c, uint32_t n, const uint8_t *rgba, struct gpu_image *out)
+make_app_image(struct ctx *c, uint32_t w, uint32_t h, const uint8_t *rgba, struct gpu_image *out)
 {
 	struct vk_bundle *vk = &c->vk;
-	VkExtent2D ext = {n, n};
+	VkExtent2D ext = {w, h};
 	VkResult ret = vk_create_image_simple(vk, ext, VK_FORMAT_R8G8B8A8_UNORM,
 	                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &out->mem,
 	                                      &out->image);
@@ -326,7 +333,7 @@ make_app_image(struct ctx *c, uint32_t n, const uint8_t *rgba, struct gpu_image 
 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 	vk_create_view(vk, out->image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, range, &out->view);
 
-	size_t size = (size_t)n * n * 4;
+	size_t size = (size_t)w * h * 4;
 	VkBuffer buf;
 	VkDeviceMemory mem;
 	vk_buffer_init(vk, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -345,7 +352,7 @@ make_app_image(struct ctx *c, uint32_t n, const uint8_t *rgba, struct gpu_image 
 	VkCommandPool pool;
 	VkCommandBuffer cmd = begin_cmd(c, &pool);
 	barrier(c, cmd, out->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {n, n, 1}};
+	VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
 	vk->vkCmdCopyBufferToImage(cmd, buf, out->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 	barrier(c, cmd, out->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	end_cmd(c, cmd, pool);
@@ -495,8 +502,8 @@ run_scenario(
 	render_eye(sc, t2, n, truth_px);
 
 	struct gpu_image gi_old, gi_new;
-	make_app_image(c, n, old_px, &gi_old);
-	make_app_image(c, n, new_px, &gi_new);
+	make_app_image(c, n, n, old_px, &gi_old);
+	make_app_image(c, n, n, new_px, &gi_new);
 
 	struct comp_smoothing_frame f = {.view_count = 1};
 	f.views[0].post = (struct xrt_normalized_rect){0, 0, 1, 1};
@@ -687,8 +694,8 @@ timing(struct ctx *c, uint32_t w, uint32_t h, uint32_t reduction)
 		return;
 	}
 	struct gpu_image img[2];
-	make_app_image(c, w, NULL, &img[0]);
-	make_app_image(c, w, NULL, &img[1]);
+	make_app_image(c, w, h, NULL, &img[0]);
+	make_app_image(c, w, h, NULL, &img[1]);
 
 	struct comp_smoothing_frame f = {.view_count = 2};
 	for (int i = 0; i < 2; i++) {
@@ -722,7 +729,7 @@ timing(struct ctx *c, uint32_t w, uint32_t h, uint32_t reduction)
 			done++;
 		}
 	}
-	printf("timing  %ux%u per eye, 2 eyes, luma reduction %u:\n", w, w, reduction);
+	printf("timing  %ux%u per eye, 2 eyes, luma reduction %u:\n", w, h, reduction);
 	printf("  push() on compositor thread: mean %.3f ms, max %.3f ms\n", push_ms / done, push_max);
 	printf("  GPU main queue  prep+warp : %.3f ms\n", prep / done * 1e-6);
 	printf("  GPU flow queue  optical flow, both directions: %.3f ms\n", flow / done * 1e-6);
@@ -733,15 +740,145 @@ timing(struct ctx *c, uint32_t w, uint32_t h, uint32_t reduction)
 	comp_smoothing_destroy(&cs);
 }
 
+/*!
+ * DIR/list: "size W H REDUCTION", then per line either "reset" or
+ * "NAME TIME_NS YAW_RAD" with NAME.rgba holding the frame. Writes NAME.flow,
+ * float RGBA per flow texel, for every frame there is a flow for.
+ */
+static int
+run_dir(struct ctx *c, const char *dir)
+{
+	char path[1024], name[256];
+	snprintf(path, sizeof(path), "%s/list", dir);
+	FILE *list = fopen(path, "r");
+	uint32_t w, h, reduction;
+	if (list == NULL || fscanf(list, "size %u %u %u\n", &w, &h, &reduction) != 3) {
+		fprintf(stderr, "bad list %s\n", path);
+		return 2;
+	}
+
+	struct comp_smoothing *cs = comp_smoothing_create(&c->vk, &c->shaders, reduction, (VkExtent2D){w, h}, 1);
+	if (cs == NULL) {
+		return 3;
+	}
+	VkExtent2D fe = comp_smoothing_get_flow_extent(cs);
+	uint8_t *px = malloc((size_t)w * h * 4);
+	int64_t key = 0;
+	char line[512];
+	while (fgets(line, sizeof(line), list) != NULL) {
+		long long time_ns;
+		float yaw;
+		if (strncmp(line, "reset", 5) == 0) {
+			comp_smoothing_reset(cs);
+			continue;
+		}
+		if (sscanf(line, "%255s %lld %f", name, &time_ns, &yaw) != 3) {
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s/%s.rgba", dir, name);
+		FILE *f = fopen(path, "rb");
+		if (f == NULL || fread(px, 4, (size_t)w * h, f) != (size_t)w * h) {
+			fprintf(stderr, "bad frame %s\n", path);
+			return 2;
+		}
+		fclose(f);
+
+		struct gpu_image gi;
+		make_app_image(c, w, h, px, &gi);
+		struct comp_smoothing_frame fr = {.key = ++key, .time_ns = time_ns, .view_count = 1};
+		struct xrt_vec3 up = {0, 1, 0};
+		fr.views[0].color = gi.view;
+		fr.views[0].post = (struct xrt_normalized_rect){0, 0, 1, 1};
+		fr.views[0].fov = k_fov;
+		math_quat_from_angle_vector(yaw, &up, &fr.views[0].pose.orientation);
+		comp_smoothing_push(cs, &fr);
+		comp_smoothing_wait_idle(cs);
+
+		struct comp_smoothing_flow flow;
+		if (comp_smoothing_get(cs, key, &flow)) {
+			float *fl = read_flow(c, comp_smoothing_get_flow_image(cs, 0, flow.slot), fe);
+			snprintf(path, sizeof(path), "%s/%s.flow", dir, name);
+			f = fopen(path, "wb");
+			fwrite(fl, 4 * sizeof(float), (size_t)fe.width * fe.height, f);
+			fclose(f);
+			free(fl);
+		}
+		destroy_app_image(c, &gi);
+	}
+	printf("flow %u %u\n", fe.width, fe.height);
+	fclose(list);
+	free(px);
+	comp_smoothing_destroy(&cs);
+	return 0;
+}
+
+//! Refreshes in a pattern of N(ew) and R(epeat), returns how many were engaged.
+static uint32_t
+gate_run(struct comp_smoothing_gate *g, int64_t *key, const char *pattern, uint32_t times)
+{
+	uint32_t engaged = 0;
+	for (uint32_t i = 0; i < times; i++) {
+		for (const char *p = pattern; *p != '\0'; p++) {
+			*key += *p == 'N' ? 1 : 0;
+			engaged += comp_smoothing_gate_tick(g, *key) ? 1 : 0;
+		}
+	}
+	return engaged;
+}
+
+static int
+check_gate(void)
+{
+	int fails = 0;
+	struct comp_smoothing_gate g;
+	int64_t key = 1;
+
+#define CHECK(C)                                                                                                       \
+	do {                                                                                                           \
+		if (!(C)) {                                                                                            \
+			printf("FAIL gate: %s\n", #C);                                                                 \
+			fails++;                                                                                       \
+		}                                                                                                      \
+	} while (0)
+
+	comp_smoothing_gate_init(&g);
+	CHECK(gate_run(&g, &key, "N", 1000) == 0);                  // Full rate.
+	CHECK(gate_run(&g, &key, "RNNNNNNNNNNNNNNNNNNNNNNN", 20) == 0); // Lone misses.
+	CHECK(gate_run(&g, &key, "RRRRRRRRRR", 1) == 0);            // One long hitch.
+	CHECK(gate_run(&g, &key, "N", 100) == 0);
+	CHECK(gate_run(&g, &key, "NR", 2) == 1);                    // Half rate: on at the second miss.
+	CHECK(gate_run(&g, &key, "NR", 100) == 200);                // Stays on.
+	CHECK(gate_run(&g, &key, "NNNNNNNNNR", 20) == 200);         // As does 90% of frames on time.
+	CHECK(gate_run(&g, &key, "N", COMP_SMOOTHING_RELEASE_QUIET - 1) == COMP_SMOOTHING_RELEASE_QUIET - 1);
+	CHECK(gate_run(&g, &key, "N", 500) == 0);                   // Released.
+	CHECK(gate_run(&g, &key, "R", 1) == 0);                     // The first miss again does nothing.
+
+#undef CHECK
+	printf("gate: %s\n", fails ? "FAILED" : "ok");
+	return fails;
+}
+
 int
 main(int argc, char **argv)
 {
-	uint32_t n = argc > 1 ? (uint32_t)atoi(argv[1]) : 1600;
+	const bool run = argc > 2 && strcmp(argv[1], "run") == 0;
+	const bool only_timing = argc > 3 && strcmp(argv[1], "timing") == 0;
+	uint32_t n = argc > 1 && !run && !only_timing ? (uint32_t)atoi(argv[1]) : 1600;
 
 	struct ctx c = {0};
 	if (!init_vulkan(&c)) {
 		fprintf(stderr, "Vulkan init failed\n");
 		return 2;
+	}
+	if (run) {
+		return run_dir(&c, argv[2]);
+	}
+	if (only_timing) {
+		uint32_t w = (uint32_t)atoi(argv[2]), h = (uint32_t)atoi(argv[3]);
+		for (uint32_t r = 4; r <= 8; r += 2) {
+			timing(&c, w, h, r);
+		}
+		return 0;
 	}
 	struct comp_smoothing *cs = comp_smoothing_create(&c.vk, &c.shaders, 4, (VkExtent2D){n, n}, 1);
 	if (cs == NULL) {
@@ -773,7 +910,7 @@ main(int argc, char **argv)
 	printf("%-32s %6s %6s %6s %6s %6s | %8s %8s | %8s %8s\n", "scenario", "true", "epe", "med", "p90", "conf",
 	       "warp", "extrap", "warp-pl", "extr-pl");
 
-	int fails = 0;
+	int fails = check_gate();
 	for (size_t i = 0; i < ARRAY_SIZE(scenarios); i++) {
 		struct result r = {0};
 		if (!run_scenario(&c, cs, &scenarios[i].sc, n, scenarios[i].compensate, &r)) {

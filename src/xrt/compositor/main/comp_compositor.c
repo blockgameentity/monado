@@ -369,7 +369,7 @@ smoothing_layer_key(const struct comp_layer *layer)
  * Before drawing: if there is a finished flow for the app frame that is about
  * to be shown again, hand it to the layer.
  *
- * Returns true if there is a layer to smooth, flow or not: the fast path has
+ * Returns true if smoothing is engaged for a layer, flow or not: the fast path has
  * no place for the flow, and switching between it and the layer squasher from
  * one refresh to the next would make the sharpness flicker.
  */
@@ -382,6 +382,11 @@ smoothing_prepare(struct comp_compositor *c)
 
 	struct comp_layer *layer = smoothing_find_layer(c);
 	if (layer == NULL) {
+		return false;
+	}
+
+	// Nothing to do while the app keeps up: no flow, and the fast path stays.
+	if (!comp_smoothing_tick(c->smoothing, smoothing_layer_key(layer))) {
 		return false;
 	}
 
@@ -434,9 +439,9 @@ smoothing_prepare(struct comp_compositor *c)
 
 //! After drawing: if the app delivered a new frame, have its flow computed.
 static void
-smoothing_push(struct comp_compositor *c)
+smoothing_push(struct comp_compositor *c, bool engaged)
 {
-	if (c->smoothing == NULL) {
+	if (c->smoothing == NULL || !engaged) {
 		return;
 	}
 
@@ -531,7 +536,7 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 
 	// Our own frame is on its way to the GPU, now spend a little time on the next one.
 	smoothing_release(c);
-	smoothing_push(c);
+	smoothing_push(c, smoothing_active);
 
 	u_frame_times_widget_push_sample(&c->compositor_frame_times, os_monotonic_get_ns());
 
