@@ -22,6 +22,7 @@
 #include "util/u_device.h"
 #include "util/u_device_id.h"
 #include "util/u_hand_tracking.h"
+#include "util/u_visibility_mask.h"
 #include "util/u_logging.h"
 #include "util/u_json.hpp"
 
@@ -56,6 +57,8 @@
 DEBUG_GET_ONCE_BOOL_OPTION(lh_emulate_hand, "LH_EMULATE_HAND", true)
 DEBUG_GET_ONCE_FLOAT_OPTION(lh_override_ipd, "LH_OVERRIDE_IPD_MM", -1.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(lh_standby_on_exit, "LH_STANDBY_ON_EXIT", false)
+DEBUG_GET_ONCE_BOOL_OPTION(lh_hidden_area_mesh, "LH_HIDDEN_AREA_MESH", true)
+DEBUG_GET_ONCE_FLOAT_OPTION(lh_hidden_area_margin_deg, "LH_HIDDEN_AREA_MARGIN_DEG", 2.0f)
 
 // Each device will have its own input class.
 struct InputClass
@@ -313,6 +316,7 @@ HmdDevice::HmdDevice(const DeviceBuilder &builder) : Device(builder)
 	SETUP_MEMBER_FUNC(set_brightness);
 	SETUP_MEMBER_FUNC(get_brightness);
 	SETUP_MEMBER_FUNC(get_compositor_info);
+	SETUP_MEMBER_FUNC(get_visibility_mask);
 #undef SETUP_MEMBER_FUNC
 }
 
@@ -1226,6 +1230,41 @@ HmdDevice::compute_distortion(uint32_t view, float u, float v, xrt_uv_triplet *o
 	out_result->g = {coords.rfGreen[0], coords.rfGreen[1]};
 	out_result->b = {coords.rfBlue[0], coords.rfBlue[1]};
 	return XRT_SUCCESS;
+}
+
+xrt_result_t
+HmdDevice::get_visibility_mask(xrt_visibility_mask_type type, uint32_t view_index, xrt_visibility_mask **out_mask)
+{
+	// Valve's driver stores its hidden area as properties, in texture coordinates
+	// with the origin at the bottom left. We only take the outline of the visible
+	// area from it: the triangles' winding differs between the eyes, OpenXR wants
+	// them counter-clockwise, and the outline needs a margin for reprojection.
+	std::vector<xrt_vec2> outline;
+	if (debug_get_bool_option_lh_hidden_area_mesh() && view_index < 2) {
+		std::lock_guard lk(ctx->devices_mut);
+		auto id = static_cast<vr::ETrackedDeviceProperty>(vr::Prop_DisplayHiddenArea_Binary_Start +
+		                                                  vr::k_eHiddenAreaMesh_LineLoop * 2 + view_index);
+		auto it = properties.find(id);
+		if (it != properties.end() && it->second.tag == vr::k_unHiddenAreaPropertyTag) {
+			outline.resize(it->second.buffer.size() / sizeof(xrt_vec2));
+			std::memcpy(outline.data(), it->second.buffer.data(), outline.size() * sizeof(xrt_vec2));
+		}
+	}
+
+	const xrt_fov fov = this->hmd->distortion.fov[view_index];
+	const float left = std::tan(fov.angle_left), right = std::tan(fov.angle_right);
+	const float down = std::tan(fov.angle_down), up = std::tan(fov.angle_up);
+	for (xrt_vec2 &v : outline) {
+		v = {left + v.x * (right - left), down + v.y * (up - down)};
+	}
+
+	const float margin = debug_get_float_option_lh_hidden_area_margin_deg() * std::numbers::pi_v<float> / 180.0f;
+	if (!outline.empty() &&
+	    u_visibility_mask_from_outline(type, &fov, outline.data(), outline.size(), margin, out_mask)) {
+		return XRT_SUCCESS;
+	}
+
+	return u_device_get_visibility_mask(this, type, view_index, out_mask);
 }
 
 void

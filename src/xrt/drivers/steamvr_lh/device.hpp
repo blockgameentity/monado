@@ -250,6 +250,9 @@ public:
 	               xrt_pose *out_poses);
 
 	xrt_result_t
+	get_visibility_mask(xrt_visibility_mask_type type, uint32_t view_index, xrt_visibility_mask **out_mask);
+
+	xrt_result_t
 	compute_distortion(uint32_t view, float u, float v, xrt_uv_triplet *out_result);
 
 	void
