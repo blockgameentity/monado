@@ -44,6 +44,37 @@
  *
  */
 
+/*!
+ * Overlays (WayVR and similar) run for as long as the service does, so they must
+ * not keep it from being idle. That goes for every connection of the overlay's
+ * process: WayVR also holds a libmonado one, which has no session of its own.
+ * Call with `global_state.lock` held.
+ */
+static bool
+is_overlay_process_locked(struct ipc_server *s, pid_t pid)
+{
+	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+		volatile struct ipc_client_state *ics = &s->threads[i].ics;
+		if (ics->server_thread_index >= 0 && ics->client_state.session_overlay &&
+		    ics->client_state.pid == pid) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+has_non_overlay_client_locked(struct ipc_server *s)
+{
+	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+		volatile struct ipc_client_state *ics = &s->threads[i].ics;
+		if (ics->server_thread_index >= 0 && !is_overlay_process_locked(s, ics->client_state.pid)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void *
 delayed_exit_thread(void *_server)
 {
@@ -55,11 +86,11 @@ delayed_exit_thread(void *_server)
 	// Check if we still have no clients after the delay
 	os_mutex_lock(&s->global_state.lock);
 	bool should_exit =
-	    (s->exit_when_idle && s->global_state.connected_client_count == 0 && s->last_client_disconnect_ns > 0);
+	    (s->exit_when_idle && !has_non_overlay_client_locked(s) && s->last_client_disconnect_ns > 0);
 	os_mutex_unlock(&s->global_state.lock);
 
 	if (should_exit) {
-		IPC_INFO(s, "All clients disconnected for %u milliseconds, shutting down.",
+		IPC_INFO(s, "No clients other than overlays for %u milliseconds, shutting down.",
 		         (unsigned int)(s->exit_when_idle_delay_ns / U_TIME_1MS_IN_NS));
 		s->running = false;
 	}
@@ -80,7 +111,7 @@ handle_exit_on_disconnect(struct ipc_server *s)
 	}
 
 	os_mutex_lock(&s->global_state.lock);
-	bool do_delayed_exit = s->exit_when_idle && s->global_state.connected_client_count == 0;
+	bool do_delayed_exit = s->exit_when_idle && !has_non_overlay_client_locked(s);
 	os_mutex_unlock(&s->global_state.lock);
 
 	// Should we stop when all clients disconnect?
