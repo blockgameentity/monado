@@ -762,13 +762,14 @@ Context::create_component_common(vr::PropertyContainerHandle_t container,
 xrt_input *
 Context::update_component_common_locked(vr::VRInputComponentHandle_t handle, double offset)
 {
-	xrt_input *input{nullptr};
-
-	if (handle != vr::k_ulInvalidInputComponentHandle) {
-		input = this->input.handle_to_input[handle];
-		input->active = true;
-		input->timestamp = os_monotonic_get_ns() + time_s_to_ns(offset);
+	auto it = this->input.handle_to_input.find(handle);
+	if (it == this->input.handle_to_input.end() || !it->second) {
+		return nullptr;
 	}
+
+	xrt_input *input = it->second;
+	input->active = true;
+	input->timestamp = os_monotonic_get_ns() + time_s_to_ns(offset);
 
 	return input;
 }
@@ -822,7 +823,7 @@ Context::CreateScalarComponent(vr::PropertyContainerHandle_t ulContainer,
 
 		// Create the component mapping if it hasn't been created yet
 		Vec2Components *components =
-		    this->input.vec2_input_to_components.try_emplace(input, new Vec2Components).first->second.get();
+		    this->input.vec2_input_to_components.try_emplace(input, std::make_unique<Vec2Components>()).first->second.get();
 
 		vr::VRInputComponentHandle_t new_handle = device->new_input_handle_locked();
 		if (x)
@@ -864,9 +865,7 @@ Context::UpdateScalarComponent(vr::VRInputComponentHandle_t ulComponent, float f
 {
 	std::lock_guard lk(this->devices_mut);
 
-	auto h = this->input.handle_to_input.find(ulComponent);
-	if (h != this->input.handle_to_input.end() && h->second) {
-		xrt_input *input = update_component_common_locked(ulComponent, fTimeOffset);
+	if (xrt_input *input = update_component_common_locked(ulComponent, fTimeOffset); input) {
 		if (XRT_GET_INPUT_TYPE(input->name) == XRT_INPUT_TYPE_VEC2_MINUS_ONE_TO_ONE) {
 			std::unique_ptr<Vec2Components> &components = this->input.vec2_input_to_components.at(input);
 			if (components->x == ulComponent) {

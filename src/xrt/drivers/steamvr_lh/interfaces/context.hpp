@@ -48,8 +48,8 @@ public:
 
 	struct Vec2Components
 	{
-		vr::VRInputComponentHandle_t x;
-		vr::VRInputComponentHandle_t y;
+		vr::VRInputComponentHandle_t x{vr::k_ulInvalidInputComponentHandle};
+		vr::VRInputComponentHandle_t y{vr::k_ulInvalidInputComponentHandle};
 	};
 
 	/*
@@ -57,7 +57,8 @@ public:
 	 */
 	struct
 	{
-		vr::VRInputComponentHandle_t next_handle;
+		//! The last handle given out. The first one must not be 0, that is the invalid handle.
+		vr::VRInputComponentHandle_t next_handle{vr::k_ulInvalidInputComponentHandle};
 		std::unordered_map<vr::VRInputComponentHandle_t, xrt_input *> handle_to_input;
 		std::unordered_map<vr::VRInputComponentHandle_t, Vec2Components *> vec2_inputs;
 		std::unordered_map<xrt_input *, std::unique_ptr<Vec2Components>> vec2_input_to_components;
