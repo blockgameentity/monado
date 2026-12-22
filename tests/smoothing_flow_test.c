@@ -654,7 +654,7 @@ run_scenario(
 			FLOW_AT(s.x, s.y, g);
 			// The scale k is what comp_render_cs passes to layer.comp.
 			float lw = sample_luma(new_px, n, s.x, s.y);
-			float le = sample_luma(new_px, n, s.x + k * g[0] * g[2], s.y + k * g[1] * g[2]);
+			float le = sample_luma(new_px, n, s.x + k * g[0], s.y + k * g[1]);
 			float lt = luma_of(&truth_px[((size_t)y * n + x) * 4]);
 			sw += fabsf(lw - lt);
 			se += fabsf(le - lt);

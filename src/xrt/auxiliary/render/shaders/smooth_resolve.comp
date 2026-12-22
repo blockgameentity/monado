@@ -2,11 +2,24 @@
 // SPDX-License-Identifier: BSL-1.0
 /*
  * Motion smoothing, pass 3: turn the raw flow of the optical flow engine
- * into what layer.comp reads.
+ * into what layer.comp reads. Runs twice, both at flow resolution.
  *
- * Output per flow texel: xy is the flow in uv of the newer frame, z is a
- * confidence in [0, 1] and w is the forward-backward error in luma pixels,
- * for debugging.
+ * Select: for every flow texel pick what explains the two pictures best,
+ * the engine's flow, no motion at all, or "fixed to the head" (a HUD drawn
+ * into the app's picture), and say how much to trust it.
+ *
+ * Dilate: layer.comp pulls, it reads the flow where the pixel ends up, not
+ * where it comes from. A moving thing would then never get into the
+ * background in front of it, so give those texels the flow of what is
+ * moving into them.
+ *
+ * Output per flow texel: xy is the flow in uv of the newer frame, already
+ * scaled down by the confidence, z is that confidence in [0, 1] and w is the
+ * forward-backward error in luma pixels, the last two for debugging.
+ *
+ * Scaled here and not in layer.comp: both are filtered between texels, and
+ * half the confidence of a good texel times half the vector of a rejected one
+ * would move pixels that neither of them wants to.
  *
  * The flow goes from the newer frame to the older (re-projected) one, so
  * newer(p) ~ older(p + flow). A thing seen at p now will be at p - flow one
@@ -25,12 +38,33 @@ layout(constant_id = 1) const int k_grid = 4;
 layout(constant_id = 2) const float k_max_pixels = 48.0;
 // Forward-backward error in luma pixels where confidence has dropped to zero.
 layout(constant_id = 3) const float k_fb_error = 1.5;
+// Which of the two passes this is.
+layout(constant_id = 4) const bool k_dilate = false;
+// How far the dilate pass looks, in flow texels. 0 turns it off.
+layout(constant_id = 5) const int k_radius = 5;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform isampler2D fwd;
 layout(set = 0, binding = 1) uniform isampler2D bwd;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly restrict image2D dst;
+// Luma: the newer frame, the older one turned to its head pose, and as it was.
+layout(set = 0, binding = 3) uniform sampler2D luma_new;
+layout(set = 0, binding = 4) uniform sampler2D luma_ref;
+layout(set = 0, binding = 5) uniform sampler2D luma_old;
+// What the select pass wrote, for the dilate pass.
+layout(set = 0, binding = 6) uniform sampler2D selected;
+
+layout(push_constant) uniform Params
+{
+	// From the older view to the pose of the newer one, the other way round
+	// than the warp of smooth_prep.comp.
+	mat4 unwarp;
+	// From uv to tangent lengths of the older view.
+	vec4 pre;
+	vec4 post;
+	vec4 tap;
+} pc;
 
 vec2 fetch(isampler2D s, ivec2 p)
 {
@@ -50,23 +84,69 @@ vec2 bilinear(isampler2D s, vec2 pos)
 	return mix(a, b, f.y);
 }
 
-void main()
+// How different the 8x8 luma pixels around uv are from those around uv + d in
+// other, mean absolute difference.
+float residual(sampler2D other, vec2 uv, vec2 d, vec2 px)
 {
-	ivec2 size = imageSize(dst);
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (p.x >= size.x || p.y >= size.y) {
-		return;
+	float sum = 0.0;
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++) {
+			vec2 o = uv + (vec2(x, y) * 2.0 - 3.0) * px;
+			sum += abs(textureLod(luma_new, o, 0.0).r - textureLod(other, o + d, 0.0).r);
+		}
 	}
+	return sum / 16.0;
+}
 
+// Where a thing fixed to the head, at uv in the older view, is in the newer frame's pose.
+vec2 head_fixed(vec2 uv)
+{
+	vec4 v = vec4(uv, -1, 1);
+	v.xy = fma(v.xy, pc.pre.zw, pc.pre.xy);
+	v.y = -v.y;
+	v = pc.unwarp * v;
+	return v.xy * (1.0 / max(v.w, 0.00001)) * 0.5 + 0.5;
+}
+
+vec4 select_flow(ivec2 p, ivec2 size)
+{
 	vec2 luma_size = vec2(size * k_grid);
+	vec2 px = 1.0 / luma_size;
+	vec2 uv = (vec2(p) + 0.5) / vec2(size);
 	vec2 f = fetch(fwd, p);
 
 	// Where this pixel is in the older image, in flow texels.
 	vec2 pos = vec2(p) + 0.5;
 	vec2 pos_old = pos + f / float(k_grid);
 	vec2 b = bilinear(bwd, pos_old);
-
 	float err = length(f + b);
+
+	float r_flow = residual(luma_ref, uv, f * px, px);
+	float r_still = residual(luma_ref, uv, vec2(0.0), px);
+	vec2 head = head_fixed(uv) - uv;
+
+	// The head turned this into view, the older frame has nothing to
+	// compare with. Assume it is part of the world and stands still.
+	vec2 from = uv - head;
+	if (any(lessThan(from, vec2(0.0))) || any(greaterThan(from, vec2(1.0)))) {
+		return vec4(0.0, 0.0, 1.0, err);
+	}
+
+	// Fixed to the head: unchanged in the eye image although the head
+	// turned. Only where that is clearly the better story.
+	if (length(head * luma_size) > 1.5) {
+		float r_head = residual(luma_old, uv, vec2(0.0), px);
+		if (r_head < 0.08 && r_head < 0.6 * min(r_flow, r_still)) {
+			return vec4(head, 1.0, err);
+		}
+	}
+
+	// Did not move: as good an explanation as any flow, and the safe one.
+	// Catches repeating patterns that stand still and noise in flat areas.
+	if (r_still <= r_flow + 0.008) {
+		return vec4(0.0, 0.0, 1.0, err);
+	}
+
 	float conf = 1.0 - smoothstep(0.35 * k_fb_error, k_fb_error, err);
 
 	// Nothing to learn when the match leaves the older image.
@@ -76,5 +156,62 @@ void main()
 	// Very fast things are not tracked reliably, do not guess.
 	conf *= 1.0 - smoothstep(0.5 * k_max_pixels, k_max_pixels, length(f));
 
-	imageStore(dst, p, vec4(f / luma_size, conf, err));
+	// The pictures do not match there, or hardly better than without the
+	// flow: a scene cut, something new, a wrong match.
+	conf *= 1.0 - smoothstep(0.04, 0.1, r_flow);
+	conf *= 1.0 - smoothstep(0.5, 0.8, r_flow / r_still);
+
+	return vec4(f * px, conf, err);
+}
+
+vec4 dilate_flow(ivec2 p, ivec2 size)
+{
+	vec4 own = texelFetch(selected, p, 0);
+	// Flow in flow texels.
+	vec2 to_texels = vec2(size);
+	vec2 own_f = own.xy * to_texels * own.z;
+	vec4 best = own;
+	float best_len = length(own_f) + 0.25;
+
+	for (int y = -k_radius; y <= k_radius; y++) {
+		for (int x = -k_radius; x <= k_radius; x++) {
+			ivec2 q = p + ivec2(x, y);
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+				continue;
+			}
+			vec4 other = texelFetch(selected, q, 0);
+			if (other.z < 0.5) {
+				continue;
+			}
+			vec2 f = other.xy * to_texels;
+			float len = length(f);
+			if (len <= best_len) {
+				continue;
+			}
+			// Where q is half a frame interval on, the usual time of an
+			// extrapolated refresh: it moves against its flow.
+			vec2 miss = vec2(x, y) - 0.5 * f;
+			if (max(abs(miss.x), abs(miss.y)) <= 0.75) {
+				best = other;
+				best_len = len;
+			}
+		}
+	}
+
+	return best;
+}
+
+void main()
+{
+	ivec2 size = imageSize(dst);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= size.x || p.y >= size.y) {
+		return;
+	}
+
+	vec4 v = k_dilate ? dilate_flow(p, size) : select_flow(p, size);
+	if (k_dilate) {
+		v.xy *= v.z;
+	}
+	imageStore(dst, p, v);
 }

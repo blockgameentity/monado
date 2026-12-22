@@ -449,7 +449,13 @@ vec4 do_projection_uv(vec2 view_uv, uint layer, out vec2 out_uv, out bool covere
 	if (LAYER.image_info.flow_image_index != 0xFFFFFFFFu) {
 		vec3 flow = texture(source[LAYER.image_info.flow_image_index], view_uv).xyz;
 		// Stay inside this view, the image can hold both eyes side by side.
-		sample_uv = clamp(view_uv + LAYER.image_info.flow_scale * flow.z * flow.xy, 0.0, 1.0);
+		// Already scaled by its confidence, see smooth_resolve.comp.
+		vec2 moved = view_uv + LAYER.image_info.flow_scale * flow.xy;
+		// What comes in from outside the picture is unknown, smearing the
+		// border pixel over it looks worse than standing still.
+		if (all(greaterThanEqual(moved, vec2(0.0))) && all(lessThanEqual(moved, vec2(1.0)))) {
+			sample_uv = moved;
+		}
 	}
 
 	// Output view space coordinates, before subimage. Inset layer blend

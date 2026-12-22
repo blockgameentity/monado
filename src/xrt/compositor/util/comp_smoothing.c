@@ -71,10 +71,13 @@ DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_flow_unit, "XRT_SMOOTHING_FLOW_UNIT", 1.0f
 DEBUG_GET_ONCE_BOOL_OPTION(smoothing_debug_stats, "XRT_SMOOTHING_DEBUG_STATS", false)
 DEBUG_GET_ONCE_NUM_OPTION(smoothing_perf, "XRT_SMOOTHING_PERF", 1)
 DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_fb_error, "XRT_SMOOTHING_FB_ERROR", 1.5f)
+DEBUG_GET_ONCE_NUM_OPTION(smoothing_dilate, "XRT_SMOOTHING_DILATE", 5)
 
 //! Flow results that are not written to while the compositor may still read the last two it was given.
 #define SLOTS 4
 #define GRID 4
+#define BINDINGS 7
+#define SETS 5 //!< Descriptor sets per view.
 
 #define LUMA_FORMAT VK_FORMAT_R8_UNORM
 #define OUT_FORMAT VK_FORMAT_R16G16B16A16_SFLOAT
@@ -101,13 +104,16 @@ struct view_resources
 	struct image luma[2];
 	struct image ref;
 	struct image fwd, bwd;
+	//! Between the two resolve passes.
+	struct image tmp;
 	struct image out[SLOTS];
 
 	VkOpticalFlowSessionNV session;
 
 	VkDescriptorSet ds_prep;
 	VkDescriptorSet ds_warp[2]; //!< Indexed by the luma that is warped.
-	VkDescriptorSet ds_resolve;
+	VkDescriptorSet ds_resolve; //!< First pass, into tmp.
+	VkDescriptorSet ds_dilate;  //!< Second pass, into the slot.
 };
 
 //! What the frame before the one in flight looked like, the thing to flow against.
@@ -135,7 +141,7 @@ struct comp_smoothing
 	VkSampler linear, nearest;
 	VkDescriptorSetLayout ds_layout;
 	VkPipelineLayout layout;
-	VkPipeline prep_pipe, warp_pipe, resolve_pipe;
+	VkPipeline prep_pipe, warp_pipe, resolve_pipe, dilate_pipe;
 	VkDescriptorPool pool;
 
 	// One command pool per queue family and thread that records.
@@ -172,6 +178,8 @@ struct comp_smoothing
 		int64_t key;
 		int64_t time_ns;
 		int64_t prev_time_ns;
+		//! Head turn between the two frames, see smooth_resolve.comp.
+		struct push_constants unwarp[COMP_SMOOTHING_MAX_VIEWS];
 	} job;
 
 	//! Results.
@@ -315,14 +323,15 @@ create_pipelines(struct comp_smoothing *cs, const struct render_shaders *shaders
 	ret = vk_create_sampler(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &cs->linear);
 	VK_CHK_AND_RET(ret, "vk_create_sampler");
 
-	VkDescriptorSetLayoutBinding bindings[3] = {
-	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-	    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-	};
+	VkDescriptorSetLayoutBinding bindings[BINDINGS];
+	for (uint32_t i = 0; i < BINDINGS; i++) {
+		VkDescriptorType type =
+		    i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		bindings[i] = (VkDescriptorSetLayoutBinding){i, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+	}
 	VkDescriptorSetLayoutCreateInfo dsl_info = {
 	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-	    .bindingCount = 3,
+	    .bindingCount = BINDINGS,
 	    .pBindings = bindings,
 	};
 	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_info, NULL, &cs->ds_layout);
@@ -358,25 +367,38 @@ create_pipelines(struct comp_smoothing *cs, const struct render_shaders *shaders
 		int32_t grid;
 		float max_pixels;
 		float fb_error;
-	} rv = {debug_get_float_option_smoothing_flow_unit(), GRID, 48.0f, debug_get_float_option_smoothing_fb_error()};
-	VkSpecializationMapEntry rv_map[4] = {
+		VkBool32 dilate;
+		int32_t radius;
+	} rv = {debug_get_float_option_smoothing_flow_unit(),
+	        GRID,
+	        48.0f,
+	        debug_get_float_option_smoothing_fb_error(),
+	        VK_FALSE,
+	        (int32_t)debug_get_num_option_smoothing_dilate()};
+	VkSpecializationMapEntry rv_map[6] = {
 	    {0, offsetof(__typeof__(rv), unit), sizeof(float)},
 	    {1, offsetof(__typeof__(rv), grid), sizeof(int32_t)},
 	    {2, offsetof(__typeof__(rv), max_pixels), sizeof(float)},
 	    {3, offsetof(__typeof__(rv), fb_error), sizeof(float)},
+	    {4, offsetof(__typeof__(rv), dilate), sizeof(VkBool32)},
+	    {5, offsetof(__typeof__(rv), radius), sizeof(int32_t)},
 	};
-	VkSpecializationInfo si_resolve = {4, rv_map, sizeof(rv), &rv};
+	VkSpecializationInfo si_resolve = {6, rv_map, sizeof(rv), &rv};
 	ret = vk_create_compute_pipeline(vk, VK_NULL_HANDLE, shaders->smooth_resolve_comp, cs->layout, &si_resolve,
 	                                 &cs->resolve_pipe);
 	VK_CHK_AND_RET(ret, "vk_create_compute_pipeline");
+	rv.dilate = VK_TRUE;
+	ret = vk_create_compute_pipeline(vk, VK_NULL_HANDLE, shaders->smooth_resolve_comp, cs->layout, &si_resolve,
+	                                 &cs->dilate_pipe);
+	VK_CHK_AND_RET(ret, "vk_create_compute_pipeline");
 
 	VkDescriptorPoolSize sizes[2] = {
-	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 4 * COMP_SMOOTHING_MAX_VIEWS},
-	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * COMP_SMOOTHING_MAX_VIEWS},
+	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (BINDINGS - 1) * SETS * COMP_SMOOTHING_MAX_VIEWS},
+	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, SETS * COMP_SMOOTHING_MAX_VIEWS},
 	};
 	VkDescriptorPoolCreateInfo dp_info = {
 	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-	    .maxSets = 4 * COMP_SMOOTHING_MAX_VIEWS,
+	    .maxSets = SETS * COMP_SMOOTHING_MAX_VIEWS,
 	    .poolSizeCount = 2,
 	    .pPoolSizes = sizes,
 	};
@@ -422,6 +444,47 @@ write_ds(struct comp_smoothing *cs,
 		writes[count++] = w[2];
 	}
 	vk->vkUpdateDescriptorSets(vk->device, count, writes, 0, NULL);
+}
+
+//! The set of one of the two resolve passes, see smooth_resolve.comp.
+static void
+write_resolve_ds(struct comp_smoothing *cs,
+                 struct view_resources *v,
+                 VkDescriptorSet ds,
+                 uint32_t cur_luma,
+                 VkImageView storage)
+{
+	struct vk_bundle *vk = cs->vk;
+
+	const VkImageView views[BINDINGS] = {
+	    v->fwd.int_view,            //
+	    v->bwd.int_view,            //
+	    storage,                    //
+	    v->luma[cur_luma].view,     //
+	    v->ref.view,                //
+	    v->luma[1 - cur_luma].view, //
+	    v->tmp.view,                //
+	};
+	VkDescriptorImageInfo info[BINDINGS];
+	VkWriteDescriptorSet writes[BINDINGS];
+	for (uint32_t i = 0; i < BINDINGS; i++) {
+		const bool is_storage = i == 2;
+		info[i] = (VkDescriptorImageInfo){
+		    is_storage ? VK_NULL_HANDLE : (i == 3 || i == 4 || i == 5 ? cs->linear : cs->nearest),
+		    views[i],
+		    VK_IMAGE_LAYOUT_GENERAL,
+		};
+		writes[i] = (VkWriteDescriptorSet){
+		    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		    .dstSet = ds,
+		    .dstBinding = i,
+		    .descriptorCount = 1,
+		    .descriptorType =
+		        is_storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		    .pImageInfo = &info[i],
+		};
+	}
+	vk->vkUpdateDescriptorSets(vk->device, BINDINGS, writes, 0, NULL);
 }
 
 static VkResult
@@ -480,6 +543,7 @@ init_image_layouts(struct comp_smoothing *cs)
 		all[n++] = &v->ref;
 		all[n++] = &v->fwd;
 		all[n++] = &v->bwd;
+		all[n++] = &v->tmp;
 		for (uint32_t s = 0; s < SLOTS; s++) {
 			all[n++] = &v->out[s];
 		}
@@ -562,6 +626,8 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 		                   "smooth bwd", &v->bwd);
 		VK_CHK_AND_RET(ret, "create bwd");
 
+		ret = create_image(cs, OUT_FORMAT, cs->flow_extent, out_usage, 0, false, false, "smooth tmp", &v->tmp);
+		VK_CHK_AND_RET(ret, "create tmp");
 		for (uint32_t s = 0; s < SLOTS; s++) {
 			ret = create_image(cs, OUT_FORMAT, cs->flow_extent, out_usage, 0, false, false, "smooth out",
 			                   &v->out[s]);
@@ -573,12 +639,13 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 			return ret;
 		}
 
-		VkDescriptorSetLayout layouts[4] = {cs->ds_layout, cs->ds_layout, cs->ds_layout, cs->ds_layout};
-		VkDescriptorSet sets[4];
+		VkDescriptorSetLayout layouts[SETS] = {cs->ds_layout, cs->ds_layout, cs->ds_layout, cs->ds_layout,
+		                                      cs->ds_layout};
+		VkDescriptorSet sets[SETS];
 		VkDescriptorSetAllocateInfo ai = {
 		    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 		    .descriptorPool = cs->pool,
-		    .descriptorSetCount = 4,
+		    .descriptorSetCount = SETS,
 		    .pSetLayouts = layouts,
 		};
 		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, sets);
@@ -587,14 +654,13 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 		v->ds_warp[0] = sets[1];
 		v->ds_warp[1] = sets[2];
 		v->ds_resolve = sets[3];
+		v->ds_dilate = sets[4];
 
 		// Which image gets warped is picked by the set, so new one gets written into ref.
 		write_ds(cs, v->ds_warp[0], cs->linear, v->luma[0].view, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE,
 		         VK_NULL_HANDLE, v->ref.view);
 		write_ds(cs, v->ds_warp[1], cs->linear, v->luma[1].view, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE,
 		         VK_NULL_HANDLE, v->ref.view);
-		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest,
-		         v->bwd.int_view, VK_NULL_HANDLE);
 	}
 
 	ret = init_image_layouts(cs);
@@ -718,7 +784,10 @@ set_out_layout(struct comp_smoothing *cs,
 }
 
 static VkResult
-record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
+record_and_submit_resolve(struct comp_smoothing *cs,
+                          uint32_t slot,
+                          uint32_t cur_luma,
+                          const struct push_constants *unwarp)
 {
 	struct vk_bundle *vk = cs->vk;
 	VkResult ret;
@@ -730,18 +799,35 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 	};
 	vk->vkBeginCommandBuffer(cs->cmd_c, &bi);
 	vk->vkCmdWriteTimestamp(cs->cmd_c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, cs->qp_main, 2);
-	vk->vkCmdBindPipeline(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->resolve_pipe);
+	const uint32_t gx = (cs->flow_extent.width + 7) / 8;
+	const uint32_t gy = (cs->flow_extent.height + 7) / 8;
 	for (uint32_t i = 0; i < cs->view_count; i++) {
 		struct view_resources *v = &cs->v[i];
 		set_out_layout(cs, v->out[slot].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 		               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
 		               VK_ACCESS_SHADER_WRITE_BIT);
-		// Result goes into this slot's image.
-		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest,
-		         v->bwd.int_view, v->out[slot].view);
+		write_resolve_ds(cs, v, v->ds_resolve, cur_luma, v->tmp.view);
+		write_resolve_ds(cs, v, v->ds_dilate, cur_luma, v->out[slot].view);
+
+		vk->vkCmdBindPipeline(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->resolve_pipe);
 		vk->vkCmdBindDescriptorSets(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->layout, 0, 1, &v->ds_resolve,
 		                            0, NULL);
-		vk->vkCmdDispatch(cs->cmd_c, (cs->flow_extent.width + 7) / 8, (cs->flow_extent.height + 7) / 8, 1);
+		vk->vkCmdPushConstants(cs->cmd_c, cs->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(unwarp[i]),
+		                       &unwarp[i]);
+		vk->vkCmdDispatch(cs->cmd_c, gx, gy, 1);
+
+		VkMemoryBarrier mb = {
+		    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+		    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		};
+		vk->vkCmdPipelineBarrier(cs->cmd_c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+
+		vk->vkCmdBindPipeline(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->dilate_pipe);
+		vk->vkCmdBindDescriptorSets(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->layout, 0, 1, &v->ds_dilate,
+		                            0, NULL);
+		vk->vkCmdDispatch(cs->cmd_c, gx, gy, 1);
 		// The compositor reads it as an ordinary texture.
 		set_out_layout(cs, v->out[slot].image, VK_IMAGE_LAYOUT_GENERAL,
 		               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -850,6 +936,8 @@ worker_run(void *ptr)
 		int64_t key = cs->job.key;
 		int64_t time_ns = cs->job.time_ns;
 		int64_t prev_time_ns = cs->job.prev_time_ns;
+		struct push_constants unwarp[COMP_SMOOTHING_MAX_VIEWS];
+		memcpy(unwarp, cs->job.unwarp, sizeof(unwarp));
 		os_thread_helper_unlock(&cs->thread);
 
 		bool ok = vk->vkWaitForFences(vk->device, 1, &cs->fence_a, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
@@ -871,7 +959,7 @@ worker_run(void *ptr)
 				}
 				os_mutex_unlock(&cs->res.lock);
 				assert(slot < SLOTS);
-				ok = record_and_submit_resolve(cs, slot) == VK_SUCCESS;
+				ok = record_and_submit_resolve(cs, slot, cur_luma, unwarp) == VK_SUCCESS;
 			}
 		}
 		if (ok) {
@@ -1063,6 +1151,7 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 		destroy_image(vk, &v->ref);
 		destroy_image(vk, &v->fwd);
 		destroy_image(vk, &v->bwd);
+		destroy_image(vk, &v->tmp);
 		for (uint32_t s = 0; s < SLOTS; s++) {
 			destroy_image(vk, &v->out[s]);
 		}
@@ -1087,6 +1176,7 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 	D(Pipeline, cs->prep_pipe);
 	D(Pipeline, cs->warp_pipe);
 	D(Pipeline, cs->resolve_pipe);
+	D(Pipeline, cs->dilate_pipe);
 	D(PipelineLayout, cs->layout);
 	D(DescriptorSetLayout, cs->ds_layout);
 	D(Sampler, cs->linear);
@@ -1227,6 +1317,18 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 	}
 
 	// Hand over.
+	struct push_constants unwarp[COMP_SMOOTHING_MAX_VIEWS] = {0};
+	for (uint32_t i = 0; has_prev && i < f->view_count; i++) {
+		struct xrt_matrix_4x4 m;
+		struct xrt_normalized_rect pre;
+		render_calc_time_warp_matrix(&f->views[i].pose, &f->views[i].fov, &cs->hist.pose[i], &m);
+		render_calc_uv_to_tangent_lengths_rect(&cs->hist.fov[i], &pre);
+		memcpy(unwarp[i].warp, m.v, sizeof(unwarp[i].warp));
+		unwarp[i].pre[0] = pre.x;
+		unwarp[i].pre[1] = pre.y;
+		unwarp[i].pre[2] = pre.w;
+		unwarp[i].pre[3] = pre.h;
+	}
 	const int64_t prev_time_ns = cs->hist.time_ns;
 	cs->hist.valid = true;
 	cs->hist.luma_index = cur_luma;
@@ -1248,6 +1350,7 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 	cs->job.key = f->key;
 	cs->job.time_ns = f->time_ns;
 	cs->job.prev_time_ns = prev_time_ns;
+	memcpy(cs->job.unwarp, unwarp, sizeof(unwarp));
 	os_thread_helper_signal_locked(&cs->thread);
 	os_thread_helper_unlock(&cs->thread);
 
