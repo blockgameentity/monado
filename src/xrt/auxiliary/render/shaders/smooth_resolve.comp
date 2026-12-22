@@ -143,7 +143,7 @@ vec4 select_flow(ivec2 p, ivec2 size)
 
 	// Did not move: as good an explanation as any flow, and the safe one.
 	// Catches repeating patterns that stand still and noise in flat areas.
-	if (r_still <= r_flow + 0.008) {
+	if (r_still <= r_flow + 0.002) {
 		return vec4(0.0, 0.0, 1.0, err);
 	}
 

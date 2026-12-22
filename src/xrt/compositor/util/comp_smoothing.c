@@ -66,7 +66,6 @@ comp_smoothing_gate_tick(struct comp_smoothing_gate *gate, int64_t key)
 #ifdef VK_NV_optical_flow
 
 DEBUG_GET_ONCE_BOOL_OPTION(smoothing_always, "XRT_SMOOTHING_ALWAYS", false)
-DEBUG_GET_ONCE_NUM_OPTION(smoothing_hints, "XRT_SMOOTHING_HINTS", 0)
 DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_flow_unit, "XRT_SMOOTHING_FLOW_UNIT", 1.0f / 32.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(smoothing_debug_stats, "XRT_SMOOTHING_DEBUG_STATS", false)
 DEBUG_GET_ONCE_NUM_OPTION(smoothing_perf, "XRT_SMOOTHING_PERF", 1)
@@ -104,6 +103,8 @@ struct view_resources
 	struct image luma[2];
 	struct image ref;
 	struct image fwd, bwd;
+	//! Where the engine starts its search: all zero, so from "did not move".
+	struct image hint;
 	//! Between the two resolve passes.
 	struct image tmp;
 	struct image out[SLOTS];
@@ -163,8 +164,6 @@ struct comp_smoothing
 
 	//! When to work at all, only touched by the compositor thread.
 	struct comp_smoothing_gate gate;
-	//! The flow engine's hints are from frames long gone.
-	bool stale_hints;
 
 	//! Worker thread and the one job it works on.
 	struct os_thread_helper thread;
@@ -173,7 +172,6 @@ struct comp_smoothing
 		bool pending;
 		bool busy;
 		bool has_prev;
-		bool no_hints;
 		uint32_t cur_luma;
 		int64_t key;
 		int64_t time_ns;
@@ -500,9 +498,10 @@ create_session(struct comp_smoothing *cs, struct view_resources *v)
 	    .flowVectorFormat = VK_FORMAT_R16G16_S10_5_NV,
 	    .costFormat = VK_FORMAT_UNDEFINED,
 	    .outputGridSize = VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV,
-	    .hintGridSize = 0,
+	    .hintGridSize = VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV,
 	    .performanceLevel = (VkOpticalFlowPerformanceLevelNV)debug_get_num_option_smoothing_perf(),
-	    .flags = VK_OPTICAL_FLOW_SESSION_CREATE_BOTH_DIRECTIONS_BIT_NV,
+	    .flags = VK_OPTICAL_FLOW_SESSION_CREATE_BOTH_DIRECTIONS_BIT_NV |
+	             VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_HINT_BIT_NV,
 	};
 
 	VkResult ret = vk->vkCreateOpticalFlowSessionNV(vk->device, &info, NULL, &v->session);
@@ -543,6 +542,7 @@ init_image_layouts(struct comp_smoothing *cs)
 		all[n++] = &v->ref;
 		all[n++] = &v->fwd;
 		all[n++] = &v->bwd;
+		all[n++] = &v->hint;
 		all[n++] = &v->tmp;
 		for (uint32_t s = 0; s < SLOTS; s++) {
 			all[n++] = &v->out[s];
@@ -553,7 +553,7 @@ init_image_layouts(struct comp_smoothing *cs)
 		VkImageMemoryBarrier b = {
 		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 		    .srcAccessMask = 0,
-		    .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+		    .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
 		    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 		    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -561,10 +561,15 @@ init_image_layouts(struct comp_smoothing *cs)
 		    .image = all[i]->image,
 		    .subresourceRange = range,
 		};
-		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		                         0, 0, NULL, 0, NULL, 1, &b);
+		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+		                         NULL, 0, NULL, 1, &b);
 	}
 
+	for (uint32_t i = 0; i < cs->view_count; i++) {
+		VkClearColorValue zero = {0};
+		vk->vkCmdClearColorImage(cmd, cs->v[i].hint.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+	}
 	vk->vkEndCommandBuffer(cmd);
 
 	VkSubmitInfo si = {
@@ -634,6 +639,11 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 			VK_CHK_AND_RET(ret, "create out");
 		}
 
+		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent,
+		                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+		                   VK_OPTICAL_FLOW_USAGE_HINT_BIT_NV, true, false, "smooth hint", &v->hint);
+		VK_CHK_AND_RET(ret, "create hint");
+
 		ret = create_session(cs, v);
 		if (ret != VK_SUCCESS) {
 			return ret;
@@ -692,7 +702,7 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
  */
 
 static VkResult
-record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma, bool no_hints)
+record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma)
 {
 	struct vk_bundle *vk = cs->vk;
 	VkResult ret;
@@ -713,6 +723,9 @@ record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma, bool no_hin
 		ret = vk->vkBindOpticalFlowSessionImageNV(
 		    vk->device, s, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_BACKWARD_FLOW_VECTOR_NV, v->bwd.view, l);
 		VK_CHK_AND_RET(ret, "bind backward flow");
+		ret = vk->vkBindOpticalFlowSessionImageNV(vk->device, s, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_HINT_NV,
+		                                          v->hint.view, l);
+		VK_CHK_AND_RET(ret, "bind hint");
 	}
 
 	vk->vkResetCommandPool(vk->device, cs->pool_b, 0);
@@ -725,7 +738,9 @@ record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma, bool no_hin
 	for (uint32_t i = 0; i < cs->view_count; i++) {
 		VkOpticalFlowExecuteInfoNV ei = {
 		    .sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_EXECUTE_INFO_NV,
-		    .flags = no_hints ? VK_OPTICAL_FLOW_EXECUTE_DISABLE_TEMPORAL_HINTS_BIT_NV : 0,
+		    // Every pair on its own: a result must not depend on what was
+		    // compared before, which may be long ago.
+		    .flags = VK_OPTICAL_FLOW_EXECUTE_DISABLE_TEMPORAL_HINTS_BIT_NV,
 		    .regionCount = 0,
 		};
 		vk->vkCmdOpticalFlowExecuteNV(cs->cmd_b, cs->v[i].session, &ei);
@@ -931,7 +946,6 @@ worker_run(void *ptr)
 		}
 		cs->job.pending = false;
 		bool has_prev = cs->job.has_prev;
-		bool no_hints = cs->job.no_hints;
 		uint32_t cur_luma = cs->job.cur_luma;
 		int64_t key = cs->job.key;
 		int64_t time_ns = cs->job.time_ns;
@@ -945,7 +959,7 @@ worker_run(void *ptr)
 		struct comp_smoothing_stats stats = {0};
 		uint32_t slot = 0;
 		if (ok && has_prev) {
-			ok = record_and_submit_flow(cs, cur_luma, no_hints) == VK_SUCCESS;
+			ok = record_and_submit_flow(cs, cur_luma) == VK_SUCCESS;
 
 			if (ok) {
 				os_mutex_lock(&cs->res.lock);
@@ -1040,7 +1054,6 @@ comp_smoothing_create(struct vk_bundle *vk,
 	cs->reduction = reduction > 0 ? reduction : 4;
 	cs->debug_stats = debug_get_bool_option_smoothing_debug_stats();
 	cs->res.recent[0] = cs->res.recent[1] = cs->res.last_given = SLOTS; // None.
-	cs->stale_hints = true;
 	comp_smoothing_gate_init(&cs->gate);
 
 	VkPhysicalDeviceProperties props;
@@ -1151,6 +1164,7 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 		destroy_image(vk, &v->ref);
 		destroy_image(vk, &v->fwd);
 		destroy_image(vk, &v->bwd);
+		destroy_image(vk, &v->hint);
 		destroy_image(vk, &v->tmp);
 		for (uint32_t s = 0; s < SLOTS; s++) {
 			destroy_image(vk, &v->out[s]);
@@ -1201,7 +1215,6 @@ void
 comp_smoothing_reset(struct comp_smoothing *cs)
 {
 	cs->hist.valid = false;
-	cs->stale_hints = true;
 
 	os_mutex_lock(&cs->res.lock);
 	cs->res.valid = false;
@@ -1343,9 +1356,6 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 	cs->job.pending = true;
 	cs->job.busy = true;
 	cs->job.has_prev = has_prev;
-	const long hints = debug_get_num_option_smoothing_hints();
-	cs->job.no_hints = hints == 1 || (hints == 0 && cs->stale_hints);
-	cs->stale_hints = !has_prev;
 	cs->job.cur_luma = cur_luma;
 	cs->job.key = f->key;
 	cs->job.time_ns = f->time_ns;

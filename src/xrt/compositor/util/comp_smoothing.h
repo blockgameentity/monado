@@ -13,12 +13,14 @@
  * can push the moving parts a bit further, extrapolating, never
  * interpolating, so no latency is added.
  *
+ * Nothing of this runs while the app keeps up, see @ref comp_smoothing_gate.
+ *
  * Per app frame, per eye:
  *   1. (compositor thread, after it submitted its own frame) shrink the app
  *      image to a luma image and re-project the luma of the previous frame
  *      to the head pose of this one, so head turning is not in the flow.
  *   2. (optical flow queue) flow in both directions between the two.
- *   3. (main queue) check forward against backward flow and write what
+ *   3. (main queue) keep what the two pictures support and write what
  *      layer.comp reads, see smooth_resolve.comp.
  * The compositor never waits for any of it. If a result is not ready it
  * shows the normal re-projected frame.
@@ -68,7 +70,8 @@ struct comp_smoothing_frame
 //! What layer.comp needs to extrapolate a frame.
 struct comp_smoothing_flow
 {
-	//! Flow image per eye, RGBA16F, xy flow in uv, z confidence, in shader read only layout.
+	//! Flow image per eye, RGBA16F, xy flow in uv already scaled by the confidence in z,
+	//! in shader read only layout.
 	VkImageView views[COMP_SMOOTHING_MAX_VIEWS];
 	//! Which of the result slots this is, for comp_smoothing_get_flow_image.
 	uint32_t slot;
