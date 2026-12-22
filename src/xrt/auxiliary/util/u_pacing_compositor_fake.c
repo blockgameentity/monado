@@ -46,6 +46,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 // We keep track of this number of frames.
 #define FRAME_COUNT 8
 
+//! This many vblank events in a row have to disagree with the estimate to replace it.
+#define VBLANK_RELOCK_COUNT (10)
+
 /*
  * Internal helper for keeping track of frame data.
  */
@@ -125,6 +128,15 @@ struct fake_timing
 	//! The amount of time that the application needs to render frame.
 	int64_t comp_time_ns;
 
+	//! The present time last handed out, no two frames may aim for the same one.
+	int64_t last_predicted_present_time_ns;
+
+	//! Vblank events in a row that did not fit @ref last_present_time_ns.
+	uint32_t vblank_outlier_count;
+
+	//! Has any vblank event been received?
+	bool vblank_locked;
+
 	//! This won't run out, trust me.
 	int64_t frame_id_generator;
 
@@ -191,6 +203,14 @@ predict_next_frame_present_time(struct fake_timing *ft, int64_t now_ns)
 		int64_t steps = (behind_ns + period_ns - 1) / period_ns;
 		predicted_present_time_ns += steps * period_ns;
 	}
+
+	// A quick frame is done before the vblank it was made for, aiming for that one again would put
+	// two frames in one refresh. The half period tolerates changes in phase.
+	if (ft->vblank_locked && predicted_present_time_ns < ft->last_predicted_present_time_ns + period_ns / 2 &&
+	    predicted_present_time_ns > ft->last_predicted_present_time_ns - period_ns / 2) {
+		predicted_present_time_ns += period_ns;
+	}
+	ft->last_predicted_present_time_ns = predicted_present_time_ns;
 
 	return predicted_present_time_ns;
 }
@@ -431,9 +451,39 @@ static void
 pc_update_vblank_from_display_control(struct u_pacing_compositor *upc, int64_t last_vblank_ns)
 {
 	struct fake_timing *ft = fake_timing(upc);
+	const int64_t period_ns = ft->frame_period_ns;
 
-	// Use the last vblank time to sync to the output.
-	ft->last_present_time_ns = last_vblank_ns;
+	if (!ft->vblank_locked) {
+		ft->last_present_time_ns = last_vblank_ns;
+		ft->vblank_locked = true;
+		return;
+	}
+
+	// Where the current estimate has the vblank closest to this event, events can be skipped.
+	int64_t since_ns = last_vblank_ns - ft->last_present_time_ns;
+	int64_t periods = (since_ns + (since_ns >= 0 ? period_ns / 2 : -period_ns / 2)) / period_ns;
+	int64_t expected_ns = ft->last_present_time_ns + periods * period_ns;
+	int64_t error_ns = last_vblank_ns - expected_ns;
+
+	/*
+	 * The display's clock is steady, but the time of an event is when our
+	 * thread got to run, which on a busy system is late by up to milliseconds.
+	 * It is never early, so trust early events much more than late ones.
+	 */
+	if (error_ns > U_TIME_HALF_MS_IN_NS || error_ns < -U_TIME_HALF_MS_IN_NS) {
+		// Only believe a big change if it stays, like after a mode set.
+		if (++ft->vblank_outlier_count >= VBLANK_RELOCK_COUNT) {
+			ft->last_present_time_ns = last_vblank_ns;
+			ft->vblank_outlier_count = 0;
+			return;
+		}
+		error_ns = error_ns < 0 ? error_ns / 4 : 0;
+	} else {
+		ft->vblank_outlier_count = 0;
+		error_ns = error_ns < 0 ? error_ns / 4 : error_ns / 32;
+	}
+
+	ft->last_present_time_ns = expected_ns + error_ns;
 }
 
 static void
