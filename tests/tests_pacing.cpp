@@ -601,3 +601,58 @@ TEST_CASE("u_pacing_compositor_display_timing keeps cadence without present info
 
 	u_pc_destroy(&upc);
 }
+
+TEST_CASE("u_pacing_compositor_fake adapts its compositor time to the GPU end")
+{
+	const int64_t period_ns = unanoseconds(11111us).count();
+
+	MockClock clock;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(XRT_SUCCESS == u_pc_fake_create(period_ns, clock.now(), &upc));
+	clock.advance(1ms);
+
+	// Runs one frame whose GPU work ends need_ns after the wake up, returns the compositor time it was given.
+	auto run = [&](int64_t need_ns) {
+		CompositorPredictions p = beginUpdateAndPredict(upc, clock.now(), nullptr);
+		int64_t budget_ns = p.desired_present_time_ns - p.wake_up_time_ns;
+		clock.advance_to(p.wake_up_time_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, p.frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, p.frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, p.frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, p.frame_id, clock.now());
+		u_pc_info_gpu(upc, p.frame_id, clock.now() + need_ns / 2, clock.now() + need_ns, clock.now() + need_ns);
+		clock.advance_to(p.desired_present_time_ns);
+		return budget_ns;
+	};
+
+	// Steady and cheap, the budget stays at the floor (3 ms by default).
+	int64_t floor_ns = run(2'000'000);
+	for (int i = 0; i < 300; i++) {
+		CHECK(run(2'000'000) == floor_ns);
+	}
+
+	// One late frame, the next one gets more time at once.
+	run(4'500'000);
+	int64_t grown_ns = run(2'000'000);
+	CHECK(grown_ns >= 4'500'000);
+
+	// Back to cheap frames: slow to shrink, but it gets back to the floor.
+	int64_t last_ns = grown_ns;
+	for (int i = 0; i < 20; i++) {
+		int64_t b = run(2'000'000);
+		CHECK(b <= last_ns);
+		last_ns = b;
+	}
+	CHECK(last_ns > floor_ns + 500'000);
+	for (int i = 0; i < 600; i++) {
+		last_ns = run(2'000'000);
+	}
+	CHECK(last_ns == floor_ns);
+
+	// Never more than half a frame, even if the GPU takes much longer.
+	for (int i = 0; i < 5; i++) {
+		CHECK(run(9'000'000) <= period_ns / 2);
+	}
+
+	u_pc_destroy(&upc);
+}

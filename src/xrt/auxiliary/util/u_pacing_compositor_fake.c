@@ -46,6 +46,21 @@ DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 // We keep track of this number of frames.
 #define FRAME_COUNT 8
 
+//! Frames of "wake up to GPU done" times the adaptive compositor time is based on (~2.8 s at 90 Hz).
+#define NEED_COUNT 256
+
+//! The compositor time covers all but this many of the last @ref NEED_COUNT frames.
+#define NEED_SKIPPED 2
+
+//! Extra time on top of what recent frames needed, for the GPU end to scanout gap and jitter.
+#define COMP_TIME_MARGIN_NS (300 * U_TIME_1US_IN_NS)
+
+//! The compositor time moves this fraction (1/N) towards a lower target each frame.
+#define COMP_TIME_SHRINK_DIVISOR 32
+
+//! Print a one line summary this often, in frames.
+#define SUMMARY_FRAME_COUNT 2048
+
 //! This many vblank events in a row have to disagree with the estimate to replace it.
 #define VBLANK_RELOCK_COUNT (10)
 
@@ -125,8 +140,30 @@ struct fake_timing
 	 */
 	struct u_var_draggable_f32 present_to_display_offset_ms;
 
-	//! The amount of time that the application needs to render frame.
+	/*!
+	 * The time the compositor gets from waking up to the present time, adapts
+	 * between comp_time_floor_ns and comp_time_cap_ns. This sets when the app
+	 * has to be done and how old the head pose is.
+	 */
 	int64_t comp_time_ns;
+
+	//! Lowest compositor time, from the environment.
+	int64_t comp_time_floor_ns;
+
+	//! Highest compositor time, about half a frame.
+	int64_t comp_time_cap_ns;
+
+	//! Recent wake up to GPU end times, a ring.
+	int64_t need_ns[NEED_COUNT];
+
+	//! How many of need_ns are filled in.
+	uint32_t need_filled;
+
+	//! Next need_ns slot.
+	uint32_t need_next;
+
+	//! Frames seen and frames whose GPU work ended after their present time, since the last summary.
+	uint32_t summary_frames, summary_late;
 
 	//! The present time last handed out, no two frames may aim for the same one.
 	int64_t last_predicted_present_time_ns;
@@ -221,6 +258,68 @@ calc_display_time(struct fake_timing *ft, int64_t present_time_ns)
 	double offset_ms = ft->present_to_display_offset_ms.val;
 	int64_t offset_ns = time_ms_f_to_ns(offset_ms);
 	return present_time_ns + offset_ns;
+}
+
+/*!
+ * Adapts the compositor time to the time recent frames needed from wake up to
+ * GPU end: a frame that did not fit grows it at once, a lower target is
+ * followed slowly.
+ */
+static void
+adapt_comp_time(struct fake_timing *ft, struct frame *f, int64_t gpu_end_ns)
+{
+	if (f->when_woke_ns <= 0 || gpu_end_ns <= f->when_woke_ns) {
+		return;
+	}
+
+	int64_t need_ns = gpu_end_ns - f->when_woke_ns;
+	ft->need_ns[ft->need_next] = need_ns;
+	ft->need_next = (ft->need_next + 1) % NEED_COUNT;
+	if (ft->need_filled < NEED_COUNT) {
+		ft->need_filled++;
+	}
+
+	// The largest NEED_SKIPPED + 1 values of the window, the last one is what we cover.
+	int64_t top[NEED_SKIPPED + 1] = {0};
+	for (uint32_t i = 0; i < ft->need_filled; i++) {
+		int64_t v = ft->need_ns[i];
+		for (int j = 0; j <= NEED_SKIPPED; j++) {
+			if (v > top[j]) {
+				int64_t t = top[j];
+				top[j] = v;
+				v = t;
+			}
+		}
+	}
+	// Until the window has enough frames the largest one counts.
+	int64_t covered_ns = ft->need_filled > NEED_SKIPPED ? top[NEED_SKIPPED] : top[0];
+	int64_t target_ns = covered_ns + COMP_TIME_MARGIN_NS;
+
+	int64_t wanted_ns = ft->comp_time_ns;
+	if (need_ns + COMP_TIME_MARGIN_NS > wanted_ns) {
+		wanted_ns = need_ns + COMP_TIME_MARGIN_NS; // Grow at once.
+	} else if (target_ns < wanted_ns) {
+		wanted_ns -= (wanted_ns - target_ns) / COMP_TIME_SHRINK_DIVISOR;
+	}
+	if (wanted_ns < ft->comp_time_floor_ns) {
+		wanted_ns = ft->comp_time_floor_ns;
+	}
+	if (wanted_ns > ft->comp_time_cap_ns) {
+		wanted_ns = ft->comp_time_cap_ns;
+	}
+	ft->comp_time_ns = wanted_ns;
+
+	ft->summary_frames++;
+	if (f->predicted_present_time_ns > 0 && gpu_end_ns > f->predicted_present_time_ns) {
+		ft->summary_late++;
+	}
+	if (ft->summary_frames >= SUMMARY_FRAME_COUNT) {
+		UPC_LOG_I("Compositor time %.2fms (floor %.2f, cap %.2f), %u of %u frames ended after their present time",
+		          time_ns_to_ms_f(ft->comp_time_ns), time_ns_to_ms_f(ft->comp_time_floor_ns),
+		          time_ns_to_ms_f(ft->comp_time_cap_ns), ft->summary_late, ft->summary_frames);
+		ft->summary_frames = 0;
+		ft->summary_late = 0;
+	}
 }
 
 static int64_t
@@ -415,6 +514,7 @@ pc_info_gpu(
 	struct frame *f = get_frame_or_null(ft, frame_id);
 	if (f != NULL) {
 		calc_gpu_stats(ft, f, gpu_start_ns, gpu_end_ns);
+		adapt_comp_time(ft, f, gpu_end_ns);
 	}
 
 	if (u_metrics_is_active()) {
@@ -560,6 +660,13 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 		ft->comp_time_ns = min_comp_time_ns;
 	}
 
+	// The adaptive compositor time starts at the floor and never goes above about half a frame.
+	ft->comp_time_floor_ns = ft->comp_time_ns;
+	ft->comp_time_cap_ns = estimated_frame_period_ns / 2;
+	if (ft->comp_time_cap_ns < ft->comp_time_floor_ns) {
+		ft->comp_time_cap_ns = ft->comp_time_floor_ns;
+	}
+
 	// Make the next present time be in the future.
 	ft->last_present_time_ns = now_ns + U_TIME_1MS_IN_NS * 50;
 
@@ -567,7 +674,7 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 	u_var_add_root(ft, "Compositor timing info", true);
 	u_var_add_draggable_f32(ft, &ft->present_to_display_offset_ms, "Present to display offset(ms)");
 	u_var_add_ro_i64(ft, &ft->frame_period_ns, "Frame period(ns)");
-	u_var_add_i64(ft, &ft->comp_time_ns, "Compositor time(ns)");
+	u_var_add_ro_i64(ft, &ft->comp_time_ns, "Compositor time(ns)");
 	u_var_add_ro_i64(ft, &ft->last_present_time_ns, "Last present time(ns)");
 
 	// Return value.
