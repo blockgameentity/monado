@@ -1053,7 +1053,8 @@ vk_create_device(struct vk_bundle *vk,
 	struct vk_queue_pair optical_flow_queue = VK_NULL_QUEUE_PAIR;
 	if (vk->features.optical_flow) {
 		struct vk_queue_family of_queue_family = {0};
-		VkResult of_ret = vk_queue_family_find_and_avoid_graphics(vk, VK_QUEUE_OPTICAL_FLOW_BIT_NV, &of_queue_family);
+		VkResult of_ret =
+		    vk_queue_family_find_and_avoid_graphics(vk, VK_QUEUE_OPTICAL_FLOW_BIT_NV, &of_queue_family);
 		if (of_ret == VK_SUCCESS) {
 			optical_flow_queue = vk_queue_builder_add(&builder, of_queue_family.family_index);
 		} else {

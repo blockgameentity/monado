@@ -645,8 +645,12 @@ comp_render_cs_layer(struct render_compute *render,
 		switch (data->type) {
 		case XRT_LAYER_CYLINDER: required_image_samplers = 1; break;
 		case XRT_LAYER_EQUIRECT2: required_image_samplers = 1; break;
-		case XRT_LAYER_PROJECTION: required_image_samplers = 1 + (layer->smoothing.flow[view_index] != NULL); break;
-		case XRT_LAYER_PROJECTION_DEPTH: required_image_samplers = 2 + (layer->smoothing.flow[view_index] != NULL); break;
+		case XRT_LAYER_PROJECTION:
+			required_image_samplers = 1 + (layer->smoothing.flow[view_index] != NULL);
+			break;
+		case XRT_LAYER_PROJECTION_DEPTH:
+			required_image_samplers = 2 + (layer->smoothing.flow[view_index] != NULL);
+			break;
 		case XRT_LAYER_QUAD: required_image_samplers = 1; break;
 		default:
 			VK_ERROR(render->r->vk, "Skipping layer #%u, unknown type: %u", c_layer_i, data->type);

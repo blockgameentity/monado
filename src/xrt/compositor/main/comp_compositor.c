@@ -391,12 +391,13 @@ smoothing_prepare(struct comp_compositor *c)
 		struct comp_smoothing_stats st;
 		comp_smoothing_get_stats(c->smoothing, &st);
 		COMP_INFO(c,
-		          "Motion smoothing: %" PRIu64 " ticks, %" PRIu64 " extrapolated (mean k %.2f), %" PRIu64 " app frames, %" PRIu64
+		          "Motion smoothing: %" PRIu64 " ticks, %" PRIu64 " extrapolated (mean k %.2f), %" PRIu64
+		          " app frames, %" PRIu64
 		          " skipped, GPU per app frame: prep %.3f ms, flow %.3f ms, resolve %.3f ms",
 		          c->smoothing_ticks, c->smoothing_extrapolated,
 		          c->smoothing_extrapolated ? c->smoothing_k_sum / (double)c->smoothing_extrapolated : 0.0,
-		          c->smoothing_pushed, st.frames_dropped,
-		          (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6, (double)st.resolve_ns * 1e-6);
+		          c->smoothing_pushed, st.frames_dropped, (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6,
+		          (double)st.resolve_ns * 1e-6);
 		if (st.confident > 0.0f) {
 			COMP_INFO(c, "Motion smoothing: flow %.1f px mean %.1f px max, %.0f%% sure",
 			          (double)st.mean_flow_px, (double)st.max_flow_px, (double)st.confident * 100.0);

@@ -72,7 +72,8 @@ vnoise(float x, float y)
 static float
 fbm(float x, float y, float seed)
 {
-	return 0.55f * vnoise(x + seed, y) + 0.3f * vnoise(2 * x + seed, 2 * y + 7) + 0.15f * vnoise(4 * x, 4 * y + seed);
+	return 0.55f * vnoise(x + seed, y) + 0.3f * vnoise(2 * x + seed, 2 * y + 7) +
+	       0.15f * vnoise(4 * x, 4 * y + seed);
 }
 
 struct scene
@@ -119,7 +120,8 @@ shade(const struct scene *sc, struct xrt_vec3 w, float t, uint8_t out[4])
 		g = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 31);
 		b = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 77);
 	} else {
-		float az = atan2f(w.x, -w.z) * 57.2958f, el = asinf(w.y / sqrtf(w.x * w.x + w.y * w.y + w.z * w.z)) * 57.2958f;
+		float az = atan2f(w.x, -w.z) * 57.2958f,
+		      el = asinf(w.y / sqrtf(w.x * w.x + w.y * w.y + w.z * w.z)) * 57.2958f;
 		float k = 0.9f; // About a cell a degree.
 		r = 0.05f + 0.6f * fbm(az * k, el * k, 5);
 		g = 0.05f + 0.6f * fbm(az * k, el * k, 41);
@@ -343,8 +345,7 @@ make_app_image(struct ctx *c, uint32_t n, const uint8_t *rgba, struct gpu_image 
 	VkCommandPool pool;
 	VkCommandBuffer cmd = begin_cmd(c, &pool);
 	barrier(c, cmd, out->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-	                            .imageExtent = {n, n, 1}};
+	VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {n, n, 1}};
 	vk->vkCmdCopyBufferToImage(cmd, buf, out->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 	barrier(c, cmd, out->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	end_cmd(c, cmd, pool);
@@ -403,20 +404,14 @@ init_vulkan(struct ctx *c)
 	    VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
 	};
 	static const char *required_device_exts[] = {
-	    VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
-	    VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME,
-	    VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
-	    VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
-	    VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
-	    VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+	    VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,      VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME,
+	    VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,           VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+	    VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
 	};
 	static const char *optional_device_exts[] = {
-	    VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
-	    VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
-	    VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME,
-	    VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
-	    VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
-	    VK_NV_OPTICAL_FLOW_EXTENSION_NAME,
+	    VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,     VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+	    VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+	    VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,      VK_NV_OPTICAL_FLOW_EXTENSION_NAME,
 	};
 
 	struct u_extension_list *ri = u_extension_list_create_from_array(instance_exts, ARRAY_SIZE(instance_exts));
@@ -484,11 +479,12 @@ struct result
 };
 
 static bool
-run_scenario(struct ctx *c, struct comp_smoothing *cs, const struct scene *sc, uint32_t n, bool compensate, struct result *r)
+run_scenario(
+    struct ctx *c, struct comp_smoothing *cs, const struct scene *sc, uint32_t n, bool compensate, struct result *r)
 {
-	const float dt = 1.0f / 45.0f;          // App frame interval.
-	const float t0 = 0.0f, t1 = dt;         // Old and new frame.
-	const float k = 0.5f;                   // Half an app frame later, a refresh at 90 Hz.
+	const float dt = 1.0f / 45.0f;  // App frame interval.
+	const float t0 = 0.0f, t1 = dt; // Old and new frame.
+	const float k = 0.5f;           // Half an app frame later, a refresh at 90 Hz.
 	const float t2 = t1 + k * dt;
 
 	uint8_t *old_px = malloc((size_t)n * n * 4);
@@ -510,7 +506,8 @@ run_scenario(struct ctx *c, struct comp_smoothing *cs, const struct scene *sc, u
 	f.key = 1000 + (int64_t)(sc->speed * 100) + (compensate ? 1 : 0);
 	f.time_ns = (int64_t)(t0 * 1e9);
 	f.views[0].color = gi_old.view;
-	// Without compensation the older frame claims the head pose of the newer one, so the head turn stays in the flow.
+	// Without compensation the older frame claims the head pose of the newer one, so the head turn stays in the
+	// flow.
 	f.views[0].pose.orientation = pose_at(sc, compensate ? t0 : t1);
 	comp_smoothing_push(cs, &f);
 	comp_smoothing_wait_idle(cs);
@@ -557,7 +554,8 @@ run_scenario(struct ctx *c, struct comp_smoothing *cs, const struct scene *sc, u
 			vk->vkMapMemory(vk->device, mem, 0, VK_WHOLE_SIZE, 0, (void **)&p);
 			for (uint32_t x = fe.width / 2 - 4; x < fe.width / 2 + 4; x++) {
 				size_t o = ((size_t)(fe.height / 2) * fe.width + x) * 2;
-				printf("  raw (%u): %d %d  (/32: %g %g)\n", x, p[o], p[o + 1], p[o] / 32.0, p[o + 1] / 32.0);
+				printf("  raw (%u): %d %d  (/32: %g %g)\n", x, p[o], p[o + 1], p[o] / 32.0,
+				       p[o + 1] / 32.0);
 			}
 			vk->vkUnmapMemory(vk->device, mem);
 			vk->vkDestroyBuffer(vk->device, buf, NULL);
@@ -565,28 +563,29 @@ run_scenario(struct ctx *c, struct comp_smoothing *cs, const struct scene *sc, u
 		}
 		for (uint32_t x = fe.width / 2 - 4; x < fe.width / 2 + 4; x++) {
 			size_t o = ((size_t)(fe.height / 2) * fe.width + x) * 4;
-			printf("  (%u,%u): %g %g conf %g err %g\n", x, fe.height / 2, fl[o], fl[o + 1], fl[o + 2], fl[o + 3]);
+			printf("  (%u,%u): %g %g conf %g err %g\n", x, fe.height / 2, fl[o], fl[o + 1], fl[o + 2],
+			       fl[o + 3]);
 		}
 	}
 
-	// Bilinear flow lookup, uv in the newer frame.
-	#define FLOW_AT(U, V, OUT)                                                                                     \
-		do {                                                                                                   \
-			float fx = (U) * (float)fe.width - 0.5f, fy = (V) * (float)fe.height - 0.5f;                   \
-			int ix = (int)floorf(fx), iy = (int)floorf(fy);                                                \
-			float ax = fx - (float)ix, ay = fy - (float)iy;                                                \
-			for (int ch = 0; ch < 3; ch++) {                                                               \
-				float s[4];                                                                            \
-				for (int i = 0; i < 4; i++) {                                                          \
-					int cx = ix + (i & 1), cy = iy + (i >> 1);                                     \
-					cx = cx < 0 ? 0 : (cx >= (int)fe.width ? (int)fe.width - 1 : cx);             \
-					cy = cy < 0 ? 0 : (cy >= (int)fe.height ? (int)fe.height - 1 : cy);           \
-					s[i] = fl[((size_t)cy * fe.width + (size_t)cx) * 4 + (size_t)ch];              \
-				}                                                                                      \
-				(OUT)[ch] = (s[0] + (s[1] - s[0]) * ax) +                                              \
-				            ((s[2] + (s[3] - s[2]) * ax) - (s[0] + (s[1] - s[0]) * ax)) * ay;          \
+// Bilinear flow lookup, uv in the newer frame.
+#define FLOW_AT(U, V, OUT)                                                                                             \
+	do {                                                                                                           \
+		float fx = (U) * (float)fe.width - 0.5f, fy = (V) * (float)fe.height - 0.5f;                           \
+		int ix = (int)floorf(fx), iy = (int)floorf(fy);                                                        \
+		float ax = fx - (float)ix, ay = fy - (float)iy;                                                        \
+		for (int ch = 0; ch < 3; ch++) {                                                                       \
+			float s[4];                                                                                    \
+			for (int i = 0; i < 4; i++) {                                                                  \
+				int cx = ix + (i & 1), cy = iy + (i >> 1);                                             \
+				cx = cx < 0 ? 0 : (cx >= (int)fe.width ? (int)fe.width - 1 : cx);                      \
+				cy = cy < 0 ? 0 : (cy >= (int)fe.height ? (int)fe.height - 1 : cy);                    \
+				s[i] = fl[((size_t)cy * fe.width + (size_t)cx) * 4 + (size_t)ch];                      \
 			}                                                                                              \
-		} while (0)
+			(OUT)[ch] = (s[0] + (s[1] - s[0]) * ax) +                                                      \
+			            ((s[2] + (s[3] - s[2]) * ax) - (s[0] + (s[1] - s[0]) * ax)) * ay;                  \
+		}                                                                                                      \
+	} while (0)
 
 	struct xrt_normalized_rect pre;
 	render_calc_uv_to_tangent_lengths_rect(&k_fov, &pre);
@@ -789,8 +788,9 @@ main(int argc, char **argv)
 		}
 		if (!scenarios[i].compensate) {
 			// Shows why the head turn has to be taken out first: here it is not and the result gets worse.
-			printf("  (head turn left in the flow on purpose, extrapolation is %.0fx worse than timewarp)\n",
-			       r.mae_extrap / fmaxf(r.mae_warp, 1e-6f));
+			printf(
+			    "  (head turn left in the flow on purpose, extrapolation is %.0fx worse than timewarp)\n",
+			    r.mae_extrap / fmaxf(r.mae_warp, 1e-6f));
 			if (!(r.mae_extrap > r.mae_warp)) {
 				printf("  FAIL: expected this to be worse\n");
 				fails++;

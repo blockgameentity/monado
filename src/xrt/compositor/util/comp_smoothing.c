@@ -449,8 +449,8 @@ init_image_layouts(struct comp_smoothing *cs)
 		    .image = all[i]->image,
 		    .subresourceRange = range,
 		};
-		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
-		                         NULL, 0, NULL, 1, &b);
+		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		                         0, 0, NULL, 0, NULL, 1, &b);
 	}
 
 	vk->vkEndCommandBuffer(cmd);
@@ -487,10 +487,8 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 	cs->flow_extent = (VkExtent2D){w / GRID, h / GRID};
 	cs->view_count = view_count;
 
-	const VkImageUsageFlags luma_usage =
-	    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-	const VkImageUsageFlags flow_usage =
-	    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	const VkImageUsageFlags luma_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	const VkImageUsageFlags flow_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	const VkImageUsageFlags out_usage =
 	    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
@@ -498,19 +496,22 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 		struct view_resources *v = &cs->v[i];
 		const uint32_t in = VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV;
 
-		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth luma0", &v->luma[0]);
+		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth luma0",
+		                   &v->luma[0]);
 		VK_CHK_AND_RET(ret, "create luma0");
-		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth luma1", &v->luma[1]);
+		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth luma1",
+		                   &v->luma[1]);
 		VK_CHK_AND_RET(ret, "create luma1");
-		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth ref", &v->ref);
+		ret =
+		    create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth ref", &v->ref);
 		VK_CHK_AND_RET(ret, "create ref");
 
 		const uint32_t out = VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV;
-		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, true, true, "smooth fwd",
-		                   &v->fwd);
+		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, true, true,
+		                   "smooth fwd", &v->fwd);
 		VK_CHK_AND_RET(ret, "create fwd");
-		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, true, true, "smooth bwd",
-		                   &v->bwd);
+		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, true, true,
+		                   "smooth bwd", &v->bwd);
 		VK_CHK_AND_RET(ret, "create bwd");
 
 		for (uint32_t s = 0; s < SLOTS; s++) {
@@ -540,9 +541,12 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 		v->ds_resolve = sets[3];
 
 		// Which image gets warped is picked by the set, so new one gets written into ref.
-		write_ds(cs, v->ds_warp[0], cs->linear, v->luma[0].view, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, VK_NULL_HANDLE, v->ref.view);
-		write_ds(cs, v->ds_warp[1], cs->linear, v->luma[1].view, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, VK_NULL_HANDLE, v->ref.view);
-		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest, v->bwd.int_view, VK_NULL_HANDLE);
+		write_ds(cs, v->ds_warp[0], cs->linear, v->luma[0].view, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE,
+		         VK_NULL_HANDLE, v->ref.view);
+		write_ds(cs, v->ds_warp[1], cs->linear, v->luma[1].view, VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE,
+		         VK_NULL_HANDLE, v->ref.view);
+		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest,
+		         v->bwd.int_view, VK_NULL_HANDLE);
 	}
 
 	ret = init_image_layouts(cs);
@@ -555,7 +559,8 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 		if (!vk_buffer_init(vk, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 		                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
 		                    &cs->dbg_buf, &cs->dbg_mem) ||
-		    vk->vkMapMemory(vk->device, cs->dbg_mem, 0, VK_WHOLE_SIZE, 0, (void **)&cs->dbg_ptr) != VK_SUCCESS) {
+		    vk->vkMapMemory(vk->device, cs->dbg_mem, 0, VK_WHOLE_SIZE, 0, (void **)&cs->dbg_ptr) !=
+		        VK_SUCCESS) {
 			cs->debug_stats = false;
 		}
 	}
@@ -684,9 +689,10 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 		               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
 		               VK_ACCESS_SHADER_WRITE_BIT);
 		// Result goes into this slot's image.
-		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest, v->bwd.int_view, v->out[slot].view);
-		vk->vkCmdBindDescriptorSets(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->layout, 0, 1,
-		                            &v->ds_resolve, 0, NULL);
+		write_ds(cs, v->ds_resolve, cs->nearest, v->fwd.int_view, VK_IMAGE_LAYOUT_GENERAL, cs->nearest,
+		         v->bwd.int_view, v->out[slot].view);
+		vk->vkCmdBindDescriptorSets(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->layout, 0, 1, &v->ds_resolve,
+		                            0, NULL);
 		vk->vkCmdDispatch(cs->cmd_c, (cs->flow_extent.width + 7) / 8, (cs->flow_extent.height + 7) / 8, 1);
 		// The compositor reads it as an ordinary texture.
 		set_out_layout(cs, v->out[slot].image, VK_IMAGE_LAYOUT_GENERAL,
@@ -1086,7 +1092,8 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 		struct view_resources *v = &cs->v[i];
 		const struct comp_smoothing_view *in = &f->views[i];
 
-		write_ds(cs, v->ds_prep, cs->linear, in->color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, VK_NULL_HANDLE, v->luma[cur_luma].view);
+		write_ds(cs, v->ds_prep, cs->linear, in->color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		         VK_NULL_HANDLE, VK_NULL_HANDLE, v->luma[cur_luma].view);
 
 		struct push_constants pc = {0};
 		pc.post[0] = in->post.x;
@@ -1096,8 +1103,8 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 		pc.tap[0] = fabsf(in->post.w) / (4.0f * (float)cs->luma_extent.width);
 		pc.tap[1] = fabsf(in->post.h) / (4.0f * (float)cs->luma_extent.height);
 
-		vk->vkCmdBindDescriptorSets(cs->cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, cs->layout, 0, 1, &v->ds_prep,
-		                            0, NULL);
+		vk->vkCmdBindDescriptorSets(cs->cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, cs->layout, 0, 1, &v->ds_prep, 0,
+		                            NULL);
 		vk->vkCmdPushConstants(cs->cmd_a, cs->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 		vk->vkCmdDispatch(cs->cmd_a, gx, gy, 1);
 	}
