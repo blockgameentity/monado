@@ -84,6 +84,11 @@ struct comp_smoothing_stats
 	uint64_t resolve_ns;
 	uint64_t frames_done;
 	uint64_t frames_dropped; //!< Pushed while the worker was still busy.
+
+	//! Only with XRT_SMOOTHING_DEBUG_STATS=1: look at the flow of the left eye of the last frame.
+	float mean_flow_px;      //!< Mean length in luma pixels of flow with confidence over a half.
+	float max_flow_px;
+	float confident;         //!< Share of the flow texels with confidence over a half.
 };
 
 /*!

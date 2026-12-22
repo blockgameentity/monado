@@ -23,7 +23,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef VK_NV_optical_flow
+
 DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_flow_unit, "XRT_SMOOTHING_FLOW_UNIT", 1.0f / 32.0f)
+DEBUG_GET_ONCE_BOOL_OPTION(smoothing_debug_stats, "XRT_SMOOTHING_DEBUG_STATS", false)
 DEBUG_GET_ONCE_NUM_OPTION(smoothing_perf, "XRT_SMOOTHING_PERF", 1)
 DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_fb_error, "XRT_SMOOTHING_FB_ERROR", 1.5f)
 
@@ -101,6 +104,12 @@ struct comp_smoothing
 	VkSemaphore sem_a, sem_b;
 	VkQueryPool qp_main, qp_of;
 	float timestamp_period;
+
+	//! Read back the left eye result to log what the flow looks like.
+	bool debug_stats;
+	VkBuffer dbg_buf;
+	VkDeviceMemory dbg_mem;
+	uint16_t *dbg_ptr;
 
 	//! The image a push is made of, the thing the next push flows against.
 	struct history hist;
@@ -207,6 +216,14 @@ destroy_image(struct vk_bundle *vk, struct image *i)
 	D(ImageView, i->view);
 	D(Image, i->image);
 	DF(Memory, i->memory);
+}
+
+static float
+half_to_float(uint16_t h)
+{
+	const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+	float f = e == 0 ? ldexpf((float)m, -24) : (e == 31 ? INFINITY : ldexpf((float)(m + 1024), (int)e - 25));
+	return s ? -f : f;
 }
 
 static inline uint64_t
@@ -540,6 +557,16 @@ size_and_create_images(struct comp_smoothing *cs, const struct comp_smoothing_fr
 		return ret;
 	}
 
+	if (cs->debug_stats) {
+		size_t size = (size_t)cs->flow_extent.width * cs->flow_extent.height * 8;
+		if (!vk_buffer_init(vk, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		                    &cs->dbg_buf, &cs->dbg_mem) ||
+		    vk->vkMapMemory(vk->device, cs->dbg_mem, 0, VK_WHOLE_SIZE, 0, (void **)&cs->dbg_ptr) != VK_SUCCESS) {
+			cs->debug_stats = false;
+		}
+	}
+
 	cs->sized = true;
 	VK_INFO(vk, "Motion smoothing: luma %ux%u, flow %ux%u, %u view(s)", cs->luma_extent.width,
 	        cs->luma_extent.height, cs->flow_extent.width, cs->flow_extent.height, cs->view_count);
@@ -673,6 +700,23 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 		               VK_ACCESS_SHADER_READ_BIT);
 	}
 	vk->vkCmdWriteTimestamp(cs->cmd_c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, cs->qp_main, 3);
+
+	if (cs->debug_stats) {
+		VkImage img = cs->v[0].out[slot].image;
+		set_out_layout(cs, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+		               VK_ACCESS_TRANSFER_READ_BIT);
+		VkBufferImageCopy region = {
+		    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		    .imageExtent = {cs->flow_extent.width, cs->flow_extent.height, 1},
+		};
+		vk->vkCmdCopyImageToBuffer(cs->cmd_c, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cs->dbg_buf, 1,
+		                           &region);
+		set_out_layout(cs, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		               VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+	}
+
 	vk->vkEndCommandBuffer(cs->cmd_c);
 
 	VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -693,6 +737,30 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 	ret = vk->vkWaitForFences(vk->device, 1, &cs->fence_c, VK_TRUE, UINT64_MAX);
 	VK_CHK_AND_RET(ret, "wait resolve");
 	return VK_SUCCESS;
+}
+
+static void
+read_debug_stats(struct comp_smoothing *cs, struct comp_smoothing_stats *stats)
+{
+	const uint32_t n = cs->flow_extent.width * cs->flow_extent.height;
+	const float lw = (float)cs->luma_extent.width, lh = (float)cs->luma_extent.height;
+	double sum = 0;
+	uint32_t conf = 0;
+	float max = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		const uint16_t *t = &cs->dbg_ptr[i * 4];
+		if (half_to_float(t[2]) <= 0.5f) {
+			continue;
+		}
+		float x = half_to_float(t[0]) * lw, y = half_to_float(t[1]) * lh;
+		float len = sqrtf(x * x + y * y);
+		sum += len;
+		max = len > max ? len : max;
+		conf++;
+	}
+	stats->mean_flow_px = conf ? (float)(sum / conf) : 0.0f;
+	stats->max_flow_px = max;
+	stats->confident = (float)conf / (float)n;
 }
 
 static void
@@ -758,6 +826,9 @@ worker_run(void *ptr)
 		}
 		if (ok) {
 			read_timestamps(cs, has_prev, &stats);
+			if (has_prev && cs->debug_stats) {
+				read_debug_stats(cs, &stats);
+			}
 		}
 
 		os_mutex_lock(&cs->res.lock);
@@ -766,6 +837,9 @@ worker_run(void *ptr)
 			if (has_prev) {
 				cs->res.stats.flow_ns = stats.flow_ns;
 				cs->res.stats.resolve_ns = stats.resolve_ns;
+				cs->res.stats.mean_flow_px = stats.mean_flow_px;
+				cs->res.stats.max_flow_px = stats.max_flow_px;
+				cs->res.stats.confident = stats.confident;
 				cs->res.valid = true;
 				cs->res.slot = slot;
 				cs->res.key = key;
@@ -822,6 +896,7 @@ comp_smoothing_create(struct vk_bundle *vk, const struct render_shaders *shaders
 	struct comp_smoothing *cs = U_TYPED_CALLOC(struct comp_smoothing);
 	cs->vk = vk;
 	cs->reduction = reduction > 0 ? reduction : 4;
+	cs->debug_stats = debug_get_bool_option_smoothing_debug_stats();
 	cs->res.recent[0] = cs->res.recent[1] = cs->res.last_given = SLOTS; // None.
 
 	VkPhysicalDeviceProperties props;
@@ -930,6 +1005,11 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 		}
 	}
 
+	if (cs->dbg_ptr != NULL) {
+		vk->vkUnmapMemory(vk->device, cs->dbg_mem);
+	}
+	D(Buffer, cs->dbg_buf);
+	DF(Memory, cs->dbg_mem);
 	D(QueryPool, cs->qp_main);
 	D(QueryPool, cs->qp_of);
 	D(Semaphore, cs->sem_a);
@@ -1152,3 +1232,67 @@ comp_smoothing_get_raw_flow_image(struct comp_smoothing *cs, uint32_t view_index
 {
 	return backward ? cs->v[view_index].bwd.image : cs->v[view_index].fwd.image;
 }
+
+#else // VK_NV_optical_flow
+
+// Vulkan headers without the extension: nothing to do, the compositor logs it and goes on without.
+
+bool
+comp_smoothing_supported(struct vk_bundle *vk)
+{
+	VK_INFO(vk, "Motion smoothing is off: built without VK_NV_optical_flow.");
+	return false;
+}
+
+struct comp_smoothing *
+comp_smoothing_create(struct vk_bundle *vk, const struct render_shaders *shaders, uint32_t reduction)
+{
+	comp_smoothing_supported(vk);
+	return NULL;
+}
+
+void
+comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
+{}
+
+bool
+comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame *frame)
+{
+	return false;
+}
+
+bool
+comp_smoothing_get(struct comp_smoothing *cs, int64_t key, struct comp_smoothing_flow *out_flow)
+{
+	return false;
+}
+
+void
+comp_smoothing_wait_idle(struct comp_smoothing *cs)
+{}
+
+void
+comp_smoothing_get_stats(struct comp_smoothing *cs, struct comp_smoothing_stats *out_stats)
+{
+	U_ZERO(out_stats);
+}
+
+VkExtent2D
+comp_smoothing_get_flow_extent(struct comp_smoothing *cs)
+{
+	return (VkExtent2D){0, 0};
+}
+
+VkImage
+comp_smoothing_get_flow_image(struct comp_smoothing *cs, uint32_t view_index, uint32_t slot)
+{
+	return VK_NULL_HANDLE;
+}
+
+VkImage
+comp_smoothing_get_raw_flow_image(struct comp_smoothing *cs, uint32_t view_index, bool backward)
+{
+	return VK_NULL_HANDLE;
+}
+
+#endif // VK_NV_optical_flow

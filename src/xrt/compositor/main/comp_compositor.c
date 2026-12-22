@@ -75,6 +75,7 @@
 
 #include "multi/comp_multi_interface.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <assert.h>
@@ -381,6 +382,19 @@ smoothing_prepare(struct comp_compositor *c)
 		return false;
 	}
 
+	c->smoothing_ticks++;
+
+	if (c->smoothing_ticks % 450 == 0) {
+		struct comp_smoothing_stats st;
+		comp_smoothing_get_stats(c->smoothing, &st);
+		COMP_INFO(c,
+		          "Motion smoothing: %" PRIu64 " ticks, %" PRIu64 " extrapolated, %" PRIu64 " app frames, %" PRIu64
+		          " skipped, GPU per app frame: prep %.3f ms, flow %.3f ms, resolve %.3f ms, flow %.1f px mean %.1f px max, %.0f%% sure",
+		          c->smoothing_ticks, c->smoothing_extrapolated, c->smoothing_pushed, st.frames_dropped,
+		          (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6, (double)st.resolve_ns * 1e-6,
+		          (double)st.mean_flow_px, (double)st.max_flow_px, (double)st.confident * 100.0);
+	}
+
 	struct comp_smoothing_flow flow;
 	if (!comp_smoothing_get(c->smoothing, smoothing_layer_key(layer), &flow)) {
 		return false;
@@ -404,6 +418,7 @@ smoothing_prepare(struct comp_compositor *c)
 		layer->smoothing.flow[v] = flow.views[v];
 	}
 	layer->smoothing.scale = scale;
+	c->smoothing_extrapolated++;
 	return true;
 }
 
@@ -453,7 +468,9 @@ smoothing_push(struct comp_compositor *c)
 		out->extent = (VkExtent2D){(uint32_t)vd->sub.rect.extent.w, (uint32_t)vd->sub.rect.extent.h};
 	}
 
-	comp_smoothing_push(c->smoothing, &frame);
+	if (comp_smoothing_push(c->smoothing, &frame)) {
+		c->smoothing_pushed++;
+	}
 }
 
 static XRT_CHECK_RESULT xrt_result_t

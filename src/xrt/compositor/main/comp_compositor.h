@@ -170,6 +170,9 @@ struct comp_compositor
 
 	//! The app frame (see smoothing_layer_key) last handed to @ref smoothing.
 	int64_t smoothing_last_key;
+
+	//! Counters for the log line, ticks seen, ticks that were extrapolated, frames handed over.
+	uint64_t smoothing_ticks, smoothing_extrapolated, smoothing_pushed;
 };
 
 
