@@ -4,7 +4,9 @@
  * @file
  * @brief Simulates an app and the multi compositor to check the app pacer.
  *
- * The slot logic (scheduled/delivered, dropping) copies comp_multi_compositor.c.
+ * The slot logic (scheduled/delivered, dropping) and the client's wait thread
+ * copy comp_multi_compositor.c: delivering a frame blocks the app until the
+ * previous one is scheduled, and that wait counts as GPU time of the frame.
  */
 
 #include <util/u_pacing.h>
@@ -58,6 +60,7 @@ struct Result
 	double mean_sleep_ms = 0;   //!< Time the app sleeps in wait_frame.
 	int late = 0;               //!< Frames that were done after the compositor woke for their slot.
 	std::vector<int64_t> steps; //!< Spacing of predicted display times.
+	std::vector<double> ahead_ms; //!< How far ahead of its prediction each display time was.
 };
 
 //! Work of one frame: cpu until begin, draw until delivered, gpu until done.
@@ -120,6 +123,10 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 	int64_t gpu_free = 0;
 	std::function<void()> app_wait_frame;
 
+	// The client's wait thread: busy until its frame is in the scheduled slot.
+	bool waiter_busy = false;
+	std::function<void()> blocked_app;
+
 	// wait_for_scheduled_free of the wait thread, polling every ms like the real one.
 	std::function<void(int64_t, int64_t)> try_schedule = [&](int64_t id, int64_t disp) {
 		if (scheduled.active) {
@@ -131,6 +138,12 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 			}
 		}
 		scheduled = {true, id, disp};
+		waiter_busy = false;
+		if (blocked_app) {
+			auto fn = std::move(blocked_app);
+			blocked_app = nullptr;
+			fn();
+		}
 	};
 
 	app_wait_frame = [&]() {
@@ -140,6 +153,7 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 		int64_t id, wake, disp, period;
 		u_pa_predict(upa, now, &id, &wake, &disp, &period);
 		r.steps.push_back(disp);
+		r.ahead_ms.push_back((double)(disp - now) / MS);
 		Work w = work_fn(frame_index++);
 		int64_t wake_at = std::max(wake, now);
 		r.mean_sleep_ms += (double)(wake_at - now) / MS;
@@ -150,20 +164,28 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 				u_pa_mark_point(upa, id, U_TIMING_POINT_BEGIN, now);
 				at(now + w.draw + app_extra_cost, [&, id, disp, w, woke]() {
 					u_pa_mark_delivered(upa, id, now, disp);
-					int64_t gpu_start = std::max(now, gpu_free);
-					int64_t gpu_done = gpu_start + w.gpu;
-					gpu_free = gpu_done;
+					// The GPU work is submitted now, whether we block or not.
+					int64_t gpu_complete = std::max(now, gpu_free) + w.gpu;
+					gpu_free = gpu_complete;
 					r.frames++;
 					r.mean_latency_ms += (double)(disp - woke) / MS;
-					at(now, app_wait_frame);
-					at(gpu_done, [&, id, disp]() {
-						u_pa_mark_gpu_done(upa, id, now);
-						r.mean_slack_ms += (double)(disp - COMP_EXTRA - now) / MS;
-						if (now > disp - COMP_EXTRA + U_TIME_HALF_MS_IN_NS) {
-							r.late++;
-						}
-						try_schedule(id, disp);
-					});
+					auto commit = [&, id, disp, gpu_complete]() {
+						waiter_busy = true;
+						at(std::max(now, gpu_complete), [&, id, disp]() {
+							u_pa_mark_gpu_done(upa, id, now);
+							r.mean_slack_ms += (double)(disp - COMP_EXTRA - now) / MS;
+							if (now > disp - COMP_EXTRA + U_TIME_HALF_MS_IN_NS) {
+								r.late++;
+							}
+							try_schedule(id, disp);
+						});
+						at(now, app_wait_frame);
+					};
+					if (waiter_busy) {
+						blocked_app = commit;
+					} else {
+						commit();
+					}
 				});
 			});
 		});
@@ -222,6 +244,27 @@ print(const char *name, const Result &r)
 	       100.0 * r.late / r.frames, r.mean_latency_ms, r.mean_slack_ms, r.mean_sleep_ms, irregular_steps(r));
 }
 
+double
+max_ahead_ms(const Result &r, size_t from)
+{
+	double m = 0;
+	for (size_t i = from; i < r.ahead_ms.size(); i++) {
+		m = std::max(m, r.ahead_ms[i]);
+	}
+	return m;
+}
+
+void
+print_after(const char *name, const Result &r, size_t from)
+{
+	double sum = 0;
+	for (size_t i = from; i < r.ahead_ms.size(); i++) {
+		sum += r.ahead_ms[i];
+	}
+	printf("%-28s display ahead of wait_frame: mean %.1fms max %.1fms\n", name, sum / (r.ahead_ms.size() - from),
+	       max_ahead_ms(r, from));
+}
+
 } // namespace
 
 TEST_CASE("app pacer simulation")
@@ -267,6 +310,34 @@ TEST_CASE("app pacer simulation")
 		// A spike is late for its slot, nothing can be done for those, but they must not spread.
 		CHECK(r.shown0 <= r.frames * 4 / 100);
 		CHECK(r.shown2plus <= r.frames * 4 / 100);
+	}
+	SECTION("loading stalls")
+	{
+		// A world load: some frames take very long, then all is normal again.
+		std::uniform_int_distribution<int64_t> d(6 * MS, 9 * MS);
+		Result r = simulate([&](int i) { return split(i >= 1000 && i < 1008 ? 500 * MS : d(rng)); }, 3000);
+		print("8 stalls of 500ms", r);
+		print_after("  after the stalls", r, 1008);
+		// The app pacer must not keep predicting far into the future.
+		CHECK(max_ahead_ms(r, 1016) < 60.0);
+	}
+	SECTION("a slow frame every tenth")
+	{
+		std::uniform_int_distribution<int64_t> d(7 * MS, 9 * MS);
+		Result r = simulate([&](int i) { return split(i % 10 == 0 ? 40 * MS : d(rng)); }, 3000);
+		print("every 10th 40ms", r);
+		print_after("  steady state", r, 100);
+		// Not covered: the other frames don't pay for them.
+		CHECK(max_ahead_ms(r, 100) < 45.0);
+	}
+	SECTION("the app gets slower for good")
+	{
+		std::uniform_int_distribution<int64_t> d(7 * MS, 9 * MS);
+		Result r = simulate([&](int i) { return split(d(rng) + (i < 1000 ? 0 : 20 * MS)); }, 3000);
+		print("8ms, then 28ms", r);
+		// 2.5 periods a frame: shown two or three times, but none lost or late.
+		CHECK(r.shown0 < r.frames / 100);
+		CHECK(r.late < r.frames / 50);
 	}
 	SECTION("light with jittery cpu (WayVR like)")
 	{

@@ -69,12 +69,18 @@ DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
 
 /*!
  * The frame time used for prediction covers all but about 5% of the last
- * TOTAL_COUNT frames: apps with uneven frame times are not late every other
- * frame, an occasional spike does not raise the time for everyone else. A
- * smoothed average alone is late for every frame above it.
+ * TOTAL_COUNT frames, so apps with uneven frame times are not late every other
+ * frame. A smoothed average alone is late for every frame above it.
+ *
+ * Frames slower than the median by more than a display period are stalls, not
+ * unevenness: they are not covered, and neither is the average they inflate.
+ * Predicting that far ahead makes the app wait for its own frames, which counts
+ * as GPU time again and keeps the prediction up.
  */
 #define TOTAL_COUNT 64
 #define TOTAL_SKIPPED 3
+//! Frames needed before the median says anything.
+#define TOTAL_MIN_FILLED (TOTAL_SKIPPED + 1)
 
 enum u_pa_state
 {
@@ -278,30 +284,36 @@ last_return_predicted_display(const struct pacing_app *pa)
 }
 
 static int64_t
-recent_total_ns(const struct pacing_app *pa)
-{
-	// The largest TOTAL_SKIPPED + 1 values, the last of them is what we cover.
-	int64_t top[TOTAL_SKIPPED + 1] = {0};
-	for (uint32_t i = 0; i < pa->totals_filled; i++) {
-		int64_t v = pa->totals_ns[i];
-		for (int j = 0; j <= TOTAL_SKIPPED; j++) {
-			if (v > top[j]) {
-				int64_t t = top[j];
-				top[j] = v;
-				v = t;
-			}
-		}
-	}
-	return pa->totals_filled > TOTAL_SKIPPED ? top[TOTAL_SKIPPED] : 0;
-}
-
-static int64_t
 total_app_time_ns(const struct pacing_app *pa)
 {
 	int64_t total_ns = pa->app.cpu_time_ns + pa->app.draw_time_ns + pa->app.gpu_time_ns;
-	int64_t recent_ns = recent_total_ns(pa);
-	if (total_ns < recent_ns) {
-		total_ns = recent_ns;
+	uint32_t n = pa->totals_filled;
+
+	if (n >= TOTAL_MIN_FILLED) {
+		// Insertion sort, small and most of it stays in order.
+		int64_t sorted[TOTAL_COUNT];
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t k = i;
+			for (; k > 0 && sorted[k - 1] > pa->totals_ns[i]; k--) {
+				sorted[k] = sorted[k - 1];
+			}
+			sorted[k] = pa->totals_ns[i];
+		}
+
+		int64_t limit_ns = sorted[n / 2] + display_period(pa);
+
+		// Always stops, the median is below the limit.
+		uint32_t covered = n - 1 - TOTAL_SKIPPED;
+		while (sorted[covered] > limit_ns) {
+			covered--;
+		}
+
+		if (total_ns < sorted[covered]) {
+			total_ns = sorted[covered];
+		}
+		if (total_ns > limit_ns) {
+			total_ns = limit_ns;
+		}
 	}
 
 	int64_t min_ns = min_app_time(pa);
