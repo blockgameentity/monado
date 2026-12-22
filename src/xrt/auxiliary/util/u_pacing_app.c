@@ -192,6 +192,12 @@ struct pacing_app
 	uint32_t totals_next;
 
 	int64_t last_returned_ns;
+
+	//! When the app last returned from waiting for a frame.
+	int64_t last_woke_ns;
+
+	//! Smoothed time from there to it asking for the next frame.
+	int64_t loop_ns;
 };
 
 
@@ -391,12 +397,33 @@ predict_display_time(const struct pacing_app *pa, int64_t now_ns, int64_t displa
 		period_ns = display_period_ns;
 	}
 
+	/*
+	 * A frame asked for a little late still goes into its slot, the margin
+	 * is there for that. Skipping the slot wastes a whole refresh.
+	 */
+	int64_t tolerance_ns = debug_get_bool_option_use_min_frame_period() ? margin_time(pa) : 0;
+
 	// Have to have enough time to perform app work.
-	while ((val - app_and_compositor_time_ns) <= now_ns) {
+	while ((val - app_and_compositor_time_ns + tolerance_ns) <= now_ns) {
 		val += period_ns;
 	}
 
 	return val;
+}
+
+/*!
+ * Is the app's own frame longer than a display period? Then sleeping until its
+ * slot is time it needs: skipping a slot costs a refresh, sleeping up to the
+ * slot after that costs another part of one, every time. Both the frame's work
+ * and the app's loop have to be longer, so neither a fast app that was blocked
+ * nor one that overlaps its frames is rushed.
+ */
+static bool
+is_behind(const struct pacing_app *pa, int64_t display_period_ns)
+{
+	return debug_get_bool_option_use_min_frame_period() &&               //
+	       pa->app.cpu_time_ns + pa->app.draw_time_ns > display_period_ns && //
+	       pa->loop_ns > display_period_ns;
 }
 
 static bool
@@ -543,6 +570,10 @@ pa_predict(struct u_pacing_app *upa,
 		display_period_ns = U_TIME_1MS_IN_NS * 16; // Sure
 	}
 
+	if (pa->last_woke_ns > 0) {
+		do_iir_filter(&pa->loop_ns, IIR_ALPHA_LT, IIR_ALPHA_GT, now_ns - pa->last_woke_ns);
+	}
+
 	int64_t app_period_ns = calc_app_period(pa, display_period_ns);
 
 	int64_t predict_ns = predict_display_time(pa, now_ns, display_period_ns, app_period_ns);
@@ -561,6 +592,9 @@ pa_predict(struct u_pacing_app *upa,
 		wake_up_time_ns = now_ns;
 	} else {
 		wake_up_time_ns = predict_ns - total_app_and_compositor_time_ns(pa);
+		if (wake_up_time_ns < now_ns || is_behind(pa, display_period_ns)) {
+			wake_up_time_ns = now_ns;
+		}
 	}
 
 	// When the client's GPU work should have completed.
@@ -608,6 +642,7 @@ pa_mark_point(struct u_pacing_app *upa, int64_t frame_id, enum u_timing_point po
 		assert(f->state == U_RT_PREDICTED);
 
 		f->when.wait_woke_ns = when_ns;
+		pa->last_woke_ns = when_ns;
 		f->state = U_RT_WAIT_LEFT;
 		break;
 	case U_TIMING_POINT_BEGIN:

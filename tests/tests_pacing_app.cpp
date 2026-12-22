@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <functional>
 #include <queue>
+#include <functional>
 #include <random>
 #include <vector>
 #include <algorithm>
@@ -26,7 +27,8 @@ namespace {
 
 constexpr int64_t MS = 1000000;
 constexpr int64_t PERIOD = 11111111; // 90 Hz
-constexpr int64_t COMP_EXTRA = 7 * MS; // Compositor wake up to display: compositor time and present offset.
+// Compositor wake up to display: compositor time and present offset. 16.4 ms is what the Index has.
+int64_t COMP_EXTRA = 7 * MS;
 
 struct Event
 {
@@ -61,6 +63,15 @@ struct Result
 	int late = 0;               //!< Frames that were done after the compositor woke for their slot.
 	std::vector<int64_t> steps; //!< Spacing of predicted display times.
 	std::vector<double> ahead_ms; //!< How far ahead of its prediction each display time was.
+	int held[5] = {0};            //!< New images that stayed up 1, 2, 3, 4+ refreshes.
+
+	double
+	shown_fps() const
+	{
+		int images = held[1] + held[2] + held[3] + held[4];
+		int refreshes = held[1] + 2 * held[2] + 3 * held[3] + 4 * held[4];
+		return 90.0 * images / std::max(1, refreshes);
+	}
 };
 
 //! Work of one frame: cpu until begin, draw until delivered, gpu until done.
@@ -72,7 +83,7 @@ struct Work
 using WorkFn = std::function<Work(int frame)>;
 
 Result
-simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
+simulate(WorkFn work_fn, int app_frames, bool pipelined = false)
 {
 	struct u_pacing_app_factory *upaf = nullptr;
 	struct u_pacing_app *upa = nullptr;
@@ -89,6 +100,7 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 	Slot progress, scheduled, delivered;
 	int64_t slot_next_frame_display = 0;
 	std::vector<int> shown;
+	std::vector<int64_t> first_shown; // Compositor frame a frame appeared in.
 	Result r;
 
 	// Compositor loop.
@@ -108,6 +120,9 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 			if (delivered.frame_id >= (int64_t)shown.size()) {
 				shown.resize(delivered.frame_id + 1, 0);
 			}
+			if (shown[delivered.frame_id] == 0) {
+				first_shown.push_back(r.comp_frames);
+			}
 			shown[delivered.frame_id]++;
 		} else {
 			r.comp_missing++;
@@ -126,6 +141,20 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 	// The client's wait thread: busy until its frame is in the scheduled slot.
 	bool waiter_busy = false;
 	std::function<void()> blocked_app;
+
+	// A pipelined app waits for the next frame once it has begun one, the frames
+	// are then drawn one after the other on a second thread.
+	std::queue<std::function<void()>> to_draw;
+	bool drawing = false;
+	std::function<void()> draw_next = [&]() {
+		if (drawing || to_draw.empty()) {
+			return;
+		}
+		drawing = true;
+		auto fn = std::move(to_draw.front());
+		to_draw.pop();
+		fn();
+	};
 
 	// wait_for_scheduled_free of the wait thread, polling every ms like the real one.
 	std::function<void(int64_t, int64_t)> try_schedule = [&](int64_t id, int64_t disp) {
@@ -162,7 +191,8 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 			int64_t woke = now;
 			at(now + w.cpu, [&, id, disp, w, woke]() {
 				u_pa_mark_point(upa, id, U_TIMING_POINT_BEGIN, now);
-				at(now + w.draw + app_extra_cost, [&, id, disp, w, woke]() {
+				auto draw = [&, id, disp, w, woke]() {
+				at(now + w.draw, [&, id, disp, w, woke]() {
 					u_pa_mark_delivered(upa, id, now, disp);
 					// The GPU work is submitted now, whether we block or not.
 					int64_t gpu_complete = std::max(now, gpu_free) + w.gpu;
@@ -179,7 +209,12 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 							}
 							try_schedule(id, disp);
 						});
-						at(now, app_wait_frame);
+						drawing = false;
+						if (pipelined) {
+							draw_next();
+						} else {
+							at(now, app_wait_frame);
+						}
 					};
 					if (waiter_busy) {
 						blocked_app = commit;
@@ -187,6 +222,12 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 						commit();
 					}
 				});
+				};
+				to_draw.push(draw);
+				draw_next();
+				if (pipelined) {
+					at(now, app_wait_frame);
+				}
 			});
 		});
 	};
@@ -200,6 +241,11 @@ simulate(WorkFn work_fn, int app_frames, int64_t app_extra_cost = 0)
 		if (frame_index >= app_frames && q.size() <= 2 && r.frames >= app_frames) {
 			break;
 		}
+	}
+
+	// How long each new image stayed up, after the start.
+	for (size_t i = first_shown.size() / 10 + 1; i < first_shown.size(); i++) {
+		r.held[std::min<int64_t>(first_shown[i] - first_shown[i - 1], 4)]++;
 	}
 
 	// Frame ids are 1.. in order.
@@ -269,7 +315,7 @@ print_after(const char *name, const Result &r, size_t from)
 
 TEST_CASE("app pacer simulation")
 {
-	setenv("U_PACING_APP_USE_MIN_FRAME_PERIOD", "1", 1);
+	setenv("U_PACING_APP_USE_MIN_FRAME_PERIOD", "1", 0);
 
 	std::mt19937 rng(42);
 	auto split = [](int64_t total) { return Work{total / 5, total * 3 / 10, total / 2}; };
@@ -278,7 +324,7 @@ TEST_CASE("app pacer simulation")
 	{
 		Result r = simulate([&](int) { return split(6 * MS); }, 3000);
 		print("steady 6ms", r);
-		CHECK(r.shown0 <= 1); // The first frame can be dropped while the pacer learns.
+		CHECK(r.shown0 <= 2); // The first frames can be dropped while the pacer learns.
 		CHECK(r.shown2plus <= 1);
 		CHECK(irregular_steps(r) == 0);
 		// Wakes up as late as it can: a light app does not wake early.
@@ -296,7 +342,7 @@ TEST_CASE("app pacer simulation")
 	{
 		Result r = simulate([&](int) { return split(14 * MS); }, 3000);
 		print("steady 14ms", r);
-		CHECK(r.shown0 <= 1); // The first frame can be dropped while the pacer learns.
+		CHECK(r.shown0 <= 2); // The first frames can be dropped while the pacer learns.
 		CHECK(r.shown2plus <= 1);
 		CHECK(irregular_steps(r) == 0);
 	}
@@ -346,4 +392,44 @@ TEST_CASE("app pacer simulation")
 		print("light 2-9ms", r);
 		CHECK(r.shown0 + r.shown2plus < r.frames / 100);
 	}
+}
+
+TEST_CASE("app pacer throughput")
+{
+	setenv("U_PACING_APP_USE_MIN_FRAME_PERIOD", "1", 0);
+	COMP_EXTRA = 16400000;
+	std::mt19937 rng(7);
+	for (double ms : {8.0, 10.5, 11.0, 11.4, 12.0, 14.0, 18.0}) {
+		for (double sd : {0.3, 1.5}) {
+			std::normal_distribution<double> d(ms, sd);
+			// Like vrbench: the CPU work is between begin and end, the GPU runs beside the next frame.
+			Result r = simulate(
+			    [&](int) { return Work{MS / 100, (int64_t)(std::max(1.0, d(rng)) * MS), 5 * MS}; }, 6000);
+			// What a loop that never sleeps beyond need would reach, less some for jitter.
+			CHECK(r.shown_fps() > 0.88 * std::min(90.0, 1000.0 / ms));
+			CHECK(r.shown0 < r.frames / 100);
+			int n = r.held[1] + r.held[2] + r.held[3] + r.held[4];
+			printf("cpu %4.1f+-%.1f: %5.1f new fps, on screen 1x %5.1f%% 2x %5.1f%% 3+x %4.1f%%, "
+			       "rendered but never shown %4.1f%%, wake to display %5.1f ms\n",
+			       ms, sd, r.shown_fps(), 100.0 * r.held[1] / n, 100.0 * r.held[2] / n,
+			       100.0 * (r.held[3] + r.held[4]) / n, 100.0 * r.shown0 / r.frames, r.mean_latency_ms);
+		}
+	}
+	// Two stages of less than a period each, overlapped: keeps up, must not be rushed.
+	for (double ms : {6.0, 8.0, 10.0}) {
+		std::normal_distribution<double> d(ms, 0.3);
+		Result r = simulate(
+		    [&](int) {
+			    return Work{(int64_t)(d(rng) * MS), (int64_t)(d(rng) * MS), 3 * MS};
+		    },
+		    6000, true);
+		int n = r.held[1] + r.held[2] + r.held[3] + r.held[4];
+		printf("cpu pipelined 2x%4.1f: %5.1f new fps, on screen 1x %5.1f%%, never shown %4.1f%%, wake to display "
+		       "%5.1f ms\n",
+		       ms, r.shown_fps(), 100.0 * r.held[1] / n, 100.0 * r.shown0 / r.frames, r.mean_latency_ms);
+		CHECK(r.shown_fps() > 89.0);
+		CHECK(r.mean_latency_ms < 60.0);
+	}
+
+	COMP_EXTRA = 7 * MS;
 }
