@@ -16,6 +16,7 @@
 #include "pb_encode.h"
 
 #include <stdio.h>
+#include <stdint.h>
 
 #define VERSION_MAJOR 1
 #define VERSION_MINOR 1
@@ -24,9 +25,14 @@ static FILE *g_file = NULL;
 static struct os_mutex g_file_mutex;
 static bool g_metrics_initialized = false;
 static bool g_metrics_early_flush = false;
+static size_t g_bytes = 0;
+static size_t g_max_bytes = 0;
 
 DEBUG_GET_ONCE_OPTION(metrics_file, "XRT_METRICS_FILE", NULL)
 DEBUG_GET_ONCE_BOOL_OPTION(metrics_early_flush, "XRT_METRICS_EARLY_FLUSH", false)
+// Keeps a long recording bounded: at this size the file is renamed to "<file>.old"
+// (replacing the previous one) and a new one is started. 0 means no limit.
+DEBUG_GET_ONCE_NUM_OPTION(metrics_max_mb, "XRT_METRICS_MAX_MB", 0)
 
 
 
@@ -35,6 +41,41 @@ DEBUG_GET_ONCE_BOOL_OPTION(metrics_early_flush, "XRT_METRICS_EARLY_FLUSH", false
  * Helper functions.
  *
  */
+
+static void
+write_version_locked(void)
+{
+	monado_metrics_Record record = monado_metrics_Record_init_default;
+	record.which_record = monado_metrics_Record_version_tag;
+	record.record.version.major = VERSION_MAJOR;
+	record.record.version.minor = VERSION_MINOR;
+
+	uint8_t buffer[monado_metrics_Record_size + 10];
+	pb_ostream_t stream = pb_ostream_from_buffer(buffer, sizeof(buffer));
+	if (pb_encode_submessage(&stream, &monado_metrics_Record_msg, &record)) {
+		fwrite(buffer, stream.bytes_written, 1, g_file);
+		g_bytes += stream.bytes_written;
+	}
+}
+
+// Called with the mutex held.
+static void
+rotate_locked(void)
+{
+	const char *path = debug_get_option_metrics_file();
+	char old[4096];
+	snprintf(old, sizeof(old), "%s.old", path);
+
+	fclose(g_file);
+	rename(path, old);
+	g_file = fopen(path, "wb");
+	g_bytes = 0;
+	if (g_file == NULL) {
+		U_LOG_E("Could not reopen metrics file '%s', recording stops.", path);
+		return;
+	}
+	write_version_locked();
+}
 
 static void
 write_record(monado_metrics_Record *r)
@@ -51,9 +92,18 @@ write_record(monado_metrics_Record *r)
 
 	os_mutex_lock(&g_file_mutex);
 
-	fwrite(buffer, stream.bytes_written, 1, g_file);
+	if (g_file == NULL) {
+		os_mutex_unlock(&g_file_mutex);
+		return;
+	}
 
-	if (g_metrics_early_flush) {
+	fwrite(buffer, stream.bytes_written, 1, g_file);
+	g_bytes += stream.bytes_written;
+	if (g_max_bytes != 0 && g_bytes >= g_max_bytes) {
+		rotate_locked();
+	}
+
+	if (g_metrics_early_flush && g_file != NULL) {
 		fflush(g_file);
 	}
 
@@ -103,6 +153,9 @@ u_metrics_init(void)
 
 	g_metrics_initialized = true;
 	g_metrics_early_flush = debug_get_bool_option_metrics_early_flush();
+	long max_mb = debug_get_num_option_metrics_max_mb();
+	g_max_bytes = max_mb > 0 ? (size_t)max_mb * 1024 * 1024 : 0;
+	g_bytes = 0;
 
 	write_version(VERSION_MAJOR, VERSION_MINOR);
 
@@ -120,8 +173,10 @@ u_metrics_close(void)
 
 	// At least try to avoid races.
 	os_mutex_lock(&g_file_mutex);
-	fflush(g_file);
-	fclose(g_file);
+	if (g_file != NULL) {
+		fflush(g_file);
+		fclose(g_file);
+	}
 	g_file = NULL;
 	os_mutex_unlock(&g_file_mutex);
 
