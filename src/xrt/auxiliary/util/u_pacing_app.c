@@ -289,6 +289,23 @@ last_return_predicted_display(const struct pacing_app *pa)
 	return pa->last_returned_ns;
 }
 
+/*!
+ * Is the app's own frame longer than a display period? Then sleeping until its
+ * slot is time it needs: skipping a slot costs a refresh, sleeping up to the
+ * slot after that costs another part of one, every time. Both the frame's work
+ * and the app's loop have to be longer, so neither a fast app that was blocked
+ * nor one that overlaps its frames is rushed.
+ */
+static bool
+is_behind(const struct pacing_app *pa)
+{
+	int64_t display_period_ns = display_period(pa);
+
+	return debug_get_bool_option_use_min_frame_period() &&               //
+	       pa->app.cpu_time_ns + pa->app.draw_time_ns > display_period_ns && //
+	       pa->loop_ns > display_period_ns;
+}
+
 static int64_t
 total_app_time_ns(const struct pacing_app *pa)
 {
@@ -314,7 +331,8 @@ total_app_time_ns(const struct pacing_app *pa)
 			covered--;
 		}
 
-		if (total_ns < sorted[covered]) {
+		// A behind app starts at once anyway, covering its slow frames would only add latency.
+		if (total_ns < sorted[covered] && !is_behind(pa)) {
 			total_ns = sorted[covered];
 		}
 		if (total_ns > limit_ns) {
@@ -409,21 +427,6 @@ predict_display_time(const struct pacing_app *pa, int64_t now_ns, int64_t displa
 	}
 
 	return val;
-}
-
-/*!
- * Is the app's own frame longer than a display period? Then sleeping until its
- * slot is time it needs: skipping a slot costs a refresh, sleeping up to the
- * slot after that costs another part of one, every time. Both the frame's work
- * and the app's loop have to be longer, so neither a fast app that was blocked
- * nor one that overlaps its frames is rushed.
- */
-static bool
-is_behind(const struct pacing_app *pa, int64_t display_period_ns)
-{
-	return debug_get_bool_option_use_min_frame_period() &&               //
-	       pa->app.cpu_time_ns + pa->app.draw_time_ns > display_period_ns && //
-	       pa->loop_ns > display_period_ns;
 }
 
 static bool
@@ -592,7 +595,7 @@ pa_predict(struct u_pacing_app *upa,
 		wake_up_time_ns = now_ns;
 	} else {
 		wake_up_time_ns = predict_ns - total_app_and_compositor_time_ns(pa);
-		if (wake_up_time_ns < now_ns || is_behind(pa, display_period_ns)) {
+		if (wake_up_time_ns < now_ns || is_behind(pa)) {
 			wake_up_time_ns = now_ns;
 		}
 	}
