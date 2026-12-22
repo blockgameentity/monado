@@ -12,6 +12,9 @@ app frame again with timewarp only.
 Needs numpy, and pillow for --png.
 
   smoothing_scenes.py BINARY [--png DIR] [--only NAME] [--miss] [--reduction N]
+
+--baseline takes a build from before the flow came already scaled by its
+confidence, and does with its output what layer.comp did then.
 """
 
 import argparse
@@ -328,20 +331,18 @@ def compute_flow(binary, frames, tmp, reduction):
     return out
 
 
-def measure(binary, scene, reduction, interval, shown_after, tmp, warm=0, clamp_only=False):
+def measure(binary, scene, reduction, interval, shown_after, tmp, clamp_only=False):
     """App frames `interval` apart, shown again `shown_after` past the newer."""
-    n = 2 + warm
     frames = []
     images = []
-    for i in range(n):
-        t = (i - (n - 2)) * interval
+    for i in range(2):
+        t = i * interval
         img, ids = scene.render(t)
         images.append((img, ids))
         frames.append((f"f{i}", img, t + 1.0, scene.yaw_rate * t))
-    flow = compute_flow(binary, frames, tmp, reduction)[f"f{n - 1}"]
+    flow = compute_flow(binary, frames, tmp, reduction)["f1"]
 
     t1, t2 = interval, interval + shown_after
-    # The pair measured is (t=0, t=interval).
     new, new_ids = images[-1]
     truth, truth_ids = scene.render(t2 if scene.new_things is None else t1)
     yaw1 = scene.yaw_rate * t1
