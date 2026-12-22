@@ -1370,10 +1370,11 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 
 	double scale = c->settings.viewport_scale;
 
-	if (scale > 2.0) {
-		scale = 2.0;
-		COMP_DEBUG(c, "Clamped scale to 200%%\n");
+	if (scale > 3.0) {
+		scale = 3.0;
+		COMP_DEBUG(c, "Clamped scale to 300%%\n");
 	}
+	const double max_scale = scale > 2.0 ? scale : 2.0;
 
 	uint32_t w0 = (uint32_t)(xdev->hmd->views[0].display.w_pixels * scale);
 	uint32_t h0 = (uint32_t)(xdev->hmd->views[0].display.h_pixels * scale);
@@ -1453,14 +1454,14 @@ comp_main_create_system_compositor(struct xrt_system_context *xsctx,
 	for (uint32_t i = 0; i < view_count; ++i) {
 		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
 		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
-		uint32_t w_2 = xdev->hmd->views[i].display.w_pixels * 2;
-		uint32_t h_2 = xdev->hmd->views[i].display.h_pixels * 2;
+		uint32_t w_max = (uint32_t)(xdev->hmd->views[i].display.w_pixels * max_scale);
+		uint32_t h_max = (uint32_t)(xdev->hmd->views[i].display.h_pixels * max_scale);
 
 		c->view_configs[0].views[i].recommended.width_pixels  = w;
 		c->view_configs[0].views[i].recommended.height_pixels = h;
 		c->view_configs[0].views[i].recommended.sample_count  = 1;
-		c->view_configs[0].views[i].max.width_pixels          = w_2;
-		c->view_configs[0].views[i].max.height_pixels         = h_2;
+		c->view_configs[0].views[i].max.width_pixels          = w_max;
+		c->view_configs[0].views[i].max.height_pixels         = h_max;
 		c->view_configs[0].views[i].max.sample_count          = 1;
 	}
 	// clang-format on
