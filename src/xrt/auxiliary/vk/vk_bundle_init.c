@@ -662,6 +662,13 @@ filter_device_features(struct vk_bundle *vk,
 	};
 #endif
 
+#ifdef VK_NV_optical_flow
+	VkPhysicalDeviceOpticalFlowFeaturesNV optical_flow_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV,
+	    .pNext = NULL,
+	};
+#endif
+
 	VkPhysicalDeviceFeatures2 physical_device_features = {
 	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
 	    .pNext = NULL,
@@ -736,6 +743,13 @@ filter_device_features(struct vk_bundle *vk,
 	}
 #endif
 
+#ifdef VK_NV_optical_flow
+	if (vk->has_NV_optical_flow) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&physical_device_features,
+		                         (VkBaseInStructure *)&optical_flow_info);
+	}
+#endif
+
 	vk->vkGetPhysicalDeviceFeatures2( //
 	    physical_device,              // physicalDevice
 	    &physical_device_features);   // pFeatures
@@ -790,6 +804,10 @@ filter_device_features(struct vk_bundle *vk,
 
 #ifdef VK_EXT_image_tiling_control
 	CHECK(image_tiling_control, image_tiling_control_info.imageTilingControl);
+#endif
+
+#ifdef VK_NV_optical_flow
+	CHECK(optical_flow, vk->has_NV_optical_flow && optical_flow_info.opticalFlow);
 #endif
 
 	CHECK(shader_image_gather_extended, physical_device_features.features.shaderImageGatherExtended);
@@ -967,6 +985,7 @@ vk_create_device(struct vk_bundle *vk,
 	vk->features.present_wait2 = device_features.present_wait2;
 	vk->features.video_maintenance_1 = device_features.video_maintenance_1;
 	vk->features.image_tiling_control = device_features.image_tiling_control;
+	vk->features.optical_flow = device_features.optical_flow;
 
 
 	/*
@@ -1024,6 +1043,22 @@ vk_create_device(struct vk_bundle *vk,
 		ret = vk_queue_family_find_and_avoid_graphics(vk, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, &encode_queue_family);
 		if (ret == VK_SUCCESS) {
 			encode_queue = vk_queue_builder_add(&builder, encode_queue_family.family_index);
+		}
+	}
+#endif
+
+#ifdef VK_NV_optical_flow
+	// Optical flow queue, in its own family on NVIDIA. Without it the
+	// feature is unusable, so turn the feature off again.
+	struct vk_queue_pair optical_flow_queue = VK_NULL_QUEUE_PAIR;
+	if (vk->features.optical_flow) {
+		struct vk_queue_family of_queue_family = {0};
+		VkResult of_ret = vk_queue_family_find_and_avoid_graphics(vk, VK_QUEUE_OPTICAL_FLOW_BIT_NV, &of_queue_family);
+		if (of_ret == VK_SUCCESS) {
+			optical_flow_queue = vk_queue_builder_add(&builder, of_queue_family.family_index);
+		} else {
+			vk->features.optical_flow = false;
+			device_features.optical_flow = false;
 		}
 	}
 #endif
@@ -1133,6 +1168,14 @@ vk_create_device(struct vk_bundle *vk,
 	};
 #endif
 
+#ifdef VK_NV_optical_flow
+	VkPhysicalDeviceOpticalFlowFeaturesNV optical_flow_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV,
+	    .pNext = NULL,
+	    .opticalFlow = device_features.optical_flow,
+	};
+#endif
+
 	VkPhysicalDeviceFeatures enabled_features = {
 	    .shaderImageGatherExtended = device_features.shader_image_gather_extended,
 	    .shaderStorageImageWriteWithoutFormat = device_features.shader_storage_image_write_without_format,
@@ -1218,6 +1261,13 @@ vk_create_device(struct vk_bundle *vk,
 	}
 #endif
 
+#ifdef VK_NV_optical_flow
+	if (vk->has_NV_optical_flow) {
+		vk_append_to_pnext_chain((VkBaseInStructure *)&device_create_info,
+		                         (VkBaseInStructure *)&optical_flow_info);
+	}
+#endif
+
 	const VkQueueGlobalPriorityEXT *prios = NULL;
 	uint32_t prio_count = 0;
 	select_queue_priorities(vk, realtime_priority, &prios, &prio_count);
@@ -1261,6 +1311,13 @@ vk_create_device(struct vk_bundle *vk,
 
 #if defined(VK_KHR_video_encode_queue)
 	vk->encode_queue = vk_insert_get_queue(vk, &encode_queue);
+#endif
+
+#if defined(VK_NV_optical_flow)
+	vk->optical_flow_queue = vk_insert_get_queue(vk, &optical_flow_queue);
+	if (vk->has_NV_optical_flow && !vk->features.optical_flow) {
+		VK_INFO(vk, "VK_NV_optical_flow is enabled but unusable (feature or queue missing).");
+	}
 #endif
 
 	// Need to do this after functions have been gotten.

@@ -326,6 +326,9 @@ vk_print_queues_info(const struct vk_bundle *vk, enum u_logging_level log_level)
 #if defined(VK_KHR_video_encode_queue)
 	print_queue(dg, "encode_", vk->encode_queue);
 #endif
+#if defined(VK_NV_optical_flow)
+	print_queue(dg, "optical_flow_", vk->optical_flow_queue);
+#endif
 
 	U_LOG_IFL(log_level, vk->log_level, "%s", sink.buffer);
 }

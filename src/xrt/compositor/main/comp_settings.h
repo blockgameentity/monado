@@ -50,6 +50,9 @@ struct comp_settings
 
 	bool use_compute;
 
+	//! Extrapolate frames of the focused projection layer, see comp_smoothing.h.
+	bool motion_smoothing;
+
 	VkFormat formats[XRT_MAX_SWAPCHAIN_FORMATS];
 	uint32_t format_count;
 

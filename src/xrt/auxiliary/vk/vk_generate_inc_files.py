@@ -198,6 +198,11 @@ def get_device_cmds():
         Cmd("vkWaitForPresent2KHR", requires=("VK_KHR_present_wait2",)),
         None,
         Cmd("vkGetSwapchainStatusKHR", requires=("VK_KHR_shared_presentable_image",)),
+        None,
+        Cmd("vkCreateOpticalFlowSessionNV", requires=("VK_NV_optical_flow",)),
+        Cmd("vkDestroyOpticalFlowSessionNV", requires=("VK_NV_optical_flow",)),
+        Cmd("vkBindOpticalFlowSessionImageNV", requires=("VK_NV_optical_flow",)),
+        Cmd("vkCmdOpticalFlowExecuteNV", requires=("VK_NV_optical_flow",)),
     ]
 
 
@@ -297,6 +302,8 @@ def get_instance_cmds():
         None,
         Cmd("vkGetPhysicalDeviceSurfaceCapabilities2KHR", requires=("VK_KHR_get_surface_capabilities2",)),
         Cmd("vkGetPhysicalDeviceSurfaceFormats2KHR", requires=("VK_KHR_get_surface_capabilities2",)),
+        None,
+        Cmd("vkGetPhysicalDeviceOpticalFlowImageFormatsNV", requires=("VK_NV_optical_flow",)),
     ]
 
 
@@ -343,6 +350,7 @@ DEVICE_EXTENSIONS_TO_CHECK = [
     "VK_EXT_robustness2",
     "VK_ANDROID_external_format_resolve",
     "VK_GOOGLE_display_timing",
+    "VK_NV_optical_flow",
 ]
 
 

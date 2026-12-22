@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 
-#define VK_BUNDLE_MAX_QUEUES 3
+#define VK_BUNDLE_MAX_QUEUES 4
 
 /*
  *
@@ -125,6 +125,16 @@ struct vk_bundle
 	 * May alias with other queues.
 	 */
 	struct vk_bundle_queue *encode_queue;
+#endif
+
+#if defined(VK_NV_optical_flow)
+	/*!
+	 * @brief Optical flow queue (VK_NV_optical_flow).
+	 *
+	 * NULL unless the extension and its feature were requested and are
+	 * available. Lives in its own queue family on NVIDIA.
+	 */
+	struct vk_bundle_queue *optical_flow_queue;
 #endif
 
 	struct
@@ -217,6 +227,9 @@ struct vk_bundle
 
 		//! Was EXT_image_tiling_control requested, available, and enabled?
 		bool image_tiling_control;
+
+		//! Was NV_optical_flow requested, available, and enabled (with its queue)?
+		bool optical_flow;
 	} features;
 
 	struct
@@ -732,6 +745,7 @@ struct vk_device_features
 	bool present_wait2;
 	bool video_maintenance_1;
 	bool image_tiling_control;
+	bool optical_flow;
 };
 
 /*!

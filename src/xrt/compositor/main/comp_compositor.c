@@ -752,6 +752,14 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    optional_device_extensions,              //
 	    ARRAY_SIZE(optional_device_extensions)); //
 
+#ifdef VK_NV_optical_flow
+	// Only asked for when motion smoothing is switched on, so that the
+	// default device is exactly what it was before.
+	if (c->settings.motion_smoothing) {
+		u_extension_list_builder_append(optional_device_ext_builder, VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
+	}
+#endif
+
 	// Add per target optional device extensions.
 	u_extension_list_builder_append_array(                   //
 	    optional_device_ext_builder,                         //
