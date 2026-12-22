@@ -67,6 +67,15 @@ DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
  */
 #define IMMEDIATE_WAIT_FRAME_RETURN_MARGIN_NS U_TIME_HALF_MS_IN_NS
 
+/*!
+ * The frame time used for prediction covers all but about 5% of the last
+ * TOTAL_COUNT frames: apps with uneven frame times are not late every other
+ * frame, an occasional spike does not raise the time for everyone else. A
+ * smoothed average alone is late for every frame above it.
+ */
+#define TOTAL_COUNT 64
+#define TOTAL_SKIPPED 3
+
 enum u_pa_state
 {
 	U_PA_READY,
@@ -171,6 +180,11 @@ struct pacing_app
 		int64_t extra_ns;
 	} last_input;
 
+	//! Recent total app times (cpu, draw and gpu), a ring.
+	int64_t totals_ns[TOTAL_COUNT];
+	uint32_t totals_filled;
+	uint32_t totals_next;
+
 	int64_t last_returned_ns;
 };
 
@@ -264,9 +278,32 @@ last_return_predicted_display(const struct pacing_app *pa)
 }
 
 static int64_t
+recent_total_ns(const struct pacing_app *pa)
+{
+	// The largest TOTAL_SKIPPED + 1 values, the last of them is what we cover.
+	int64_t top[TOTAL_SKIPPED + 1] = {0};
+	for (uint32_t i = 0; i < pa->totals_filled; i++) {
+		int64_t v = pa->totals_ns[i];
+		for (int j = 0; j <= TOTAL_SKIPPED; j++) {
+			if (v > top[j]) {
+				int64_t t = top[j];
+				top[j] = v;
+				v = t;
+			}
+		}
+	}
+	return pa->totals_filled > TOTAL_SKIPPED ? top[TOTAL_SKIPPED] : 0;
+}
+
+static int64_t
 total_app_time_ns(const struct pacing_app *pa)
 {
 	int64_t total_ns = pa->app.cpu_time_ns + pa->app.draw_time_ns + pa->app.gpu_time_ns;
+	int64_t recent_ns = recent_total_ns(pa);
+	if (total_ns < recent_ns) {
+		total_ns = recent_ns;
+	}
+
 	int64_t min_ns = min_app_time(pa);
 
 	if (total_ns < min_ns) {
@@ -665,6 +702,12 @@ pa_mark_gpu_done(struct u_pacing_app *upa, int64_t frame_id, int64_t when_ns)
 	do_iir_filter(&pa->app.cpu_time_ns, IIR_ALPHA_LT, IIR_ALPHA_GT, diff_cpu_ns);
 	do_iir_filter(&pa->app.draw_time_ns, IIR_ALPHA_LT, IIR_ALPHA_GT, diff_draw_ns);
 	do_iir_filter(&pa->app.gpu_time_ns, IIR_ALPHA_LT, IIR_ALPHA_GT, diff_gpu_ns);
+
+	pa->totals_ns[pa->totals_next] = diff_cpu_ns + diff_draw_ns + diff_gpu_ns;
+	pa->totals_next = (pa->totals_next + 1) % TOTAL_COUNT;
+	if (pa->totals_filled < TOTAL_COUNT) {
+		pa->totals_filled++;
+	}
 
 	// Write out metrics and tracing data.
 	do_metrics(pa, f, false);
