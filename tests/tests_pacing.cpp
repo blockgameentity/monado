@@ -612,10 +612,10 @@ TEST_CASE("u_pacing_compositor_fake adapts its compositor time to the GPU end")
 	clock.advance(1ms);
 
 	// Runs one frame whose GPU work ends need_ns after the wake up, returns the compositor time it was given.
-	auto run = [&](int64_t need_ns) {
+	auto run = [&](int64_t need_ns, int64_t late_ns = 0) {
 		CompositorPredictions p = beginUpdateAndPredict(upc, clock.now(), nullptr);
 		int64_t budget_ns = p.desired_present_time_ns - p.wake_up_time_ns;
-		clock.advance_to(p.wake_up_time_ns);
+		clock.advance_to(p.wake_up_time_ns + late_ns);
 		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, p.frame_id, clock.now());
 		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, p.frame_id, clock.now());
 		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, p.frame_id, clock.now());
@@ -648,6 +648,13 @@ TEST_CASE("u_pacing_compositor_fake adapts its compositor time to the GPU end")
 		last_ns = run(2'000'000);
 	}
 	CHECK(last_ns == floor_ns);
+
+	// Waking up late eats into the time too.
+	for (int i = 0; i < 600; i++) {
+		last_ns = run(2'000'000);
+	}
+	run(2'000'000, 2'000'000);
+	CHECK(run(2'000'000) >= 4'000'000);
 
 	// Never more than half a frame, even if the GPU takes much longer.
 	for (int i = 0; i < 5; i++) {

@@ -46,7 +46,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 // We keep track of this number of frames.
 #define FRAME_COUNT 8
 
-//! Frames of "wake up to GPU done" times the adaptive compositor time is based on (~2.8 s at 90 Hz).
+//! Frames of "planned wake up to GPU done" times the adaptive compositor time is based on (~2.8 s at 90 Hz).
 #define NEED_COUNT 256
 
 //! The compositor time covers all but this many of the last @ref NEED_COUNT frames.
@@ -153,7 +153,7 @@ struct fake_timing
 	//! Highest compositor time, about half a frame.
 	int64_t comp_time_cap_ns;
 
-	//! Recent wake up to GPU end times, a ring.
+	//! Recent planned wake up to GPU end times, a ring.
 	int64_t need_ns[NEED_COUNT];
 
 	//! How many of need_ns are filled in.
@@ -261,18 +261,18 @@ calc_display_time(struct fake_timing *ft, int64_t present_time_ns)
 }
 
 /*!
- * Adapts the compositor time to the time recent frames needed from wake up to
- * GPU end: a frame that did not fit grows it at once, a lower target is
- * followed slowly.
+ * Adapts the compositor time to the time recent frames needed from the planned
+ * wake up to GPU end, so that waking late on a busy CPU counts too: a frame
+ * that did not fit grows it at once, a lower target is followed slowly.
  */
 static void
 adapt_comp_time(struct fake_timing *ft, struct frame *f, int64_t gpu_end_ns)
 {
-	if (f->when_woke_ns <= 0 || gpu_end_ns <= f->when_woke_ns) {
+	if (f->when_woke_ns <= 0 || gpu_end_ns <= f->predicted_wake_up_time_ns) {
 		return;
 	}
 
-	int64_t need_ns = gpu_end_ns - f->when_woke_ns;
+	int64_t need_ns = gpu_end_ns - f->predicted_wake_up_time_ns;
 	ft->need_ns[ft->need_next] = need_ns;
 	ft->need_next = (ft->need_next + 1) % NEED_COUNT;
 	if (ft->need_filled < NEED_COUNT) {
