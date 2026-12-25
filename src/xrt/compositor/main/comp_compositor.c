@@ -417,8 +417,9 @@ smoothing_prepare(struct comp_compositor *c)
 	const int64_t display_ns = c->frame.waited.predicted_display_time_ns;
 	const float k = (float)(display_ns - flow.time_ns) / (float)interval_ns;
 
-	// Fade out instead of following a stuck app forever.
-	float scale = k <= 1.0f ? k : 2.0f - k;
+	// Do not follow a stuck app forever. Stay there instead of fading out: that
+	// would move everything backwards, seen as a wobble whenever the app is late.
+	const float scale = k < 1.0f ? k : 1.0f;
 	if (scale < 0.05f) {
 		return true;
 	}
