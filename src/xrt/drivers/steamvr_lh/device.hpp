@@ -333,6 +333,10 @@ public:
 	restore_locked(const RememberedDevice &remembered);
 
 protected:
+	//! A tracker without a role hint must not take a hand role. Call after the name or type changed.
+	void
+	keep_tracker_off_hands();
+
 	void
 	add_hand_tracking_input(xrt_hand hand, const char *path);
 

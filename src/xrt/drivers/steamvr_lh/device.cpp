@@ -1788,6 +1788,16 @@ HmdDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 	return handle_generic_property_write(prop);
 }
 
+void
+ControllerDevice::keep_tracker_off_hands()
+{
+	// Trackers have no role hint. As an "any hand" controller, one listed before the real controller took that
+	// hand for the whole session, as roles are only assigned once.
+	if (this->name == XRT_DEVICE_VIVE_TRACKER && this->device_type == XRT_DEVICE_TYPE_ANY_HAND_CONTROLLER) {
+		this->device_type = XRT_DEVICE_TYPE_GENERIC_TRACKER;
+	}
+}
+
 vr::ETrackedPropertyError
 ControllerDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 {
@@ -1805,6 +1815,7 @@ ControllerDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 		} else {
 			this->name = input_class->second.name;
 			set_input_class(&input_class->second);
+			keep_tracker_off_hands();
 		}
 		break;
 	}
@@ -1829,6 +1840,7 @@ ControllerDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 		switch (role) {
 		case vr::TrackedControllerRole_Invalid: {
 			this->device_type = XRT_DEVICE_TYPE_ANY_HAND_CONTROLLER;
+			keep_tracker_off_hands();
 			break;
 		}
 		case vr::TrackedControllerRole_RightHand: {
