@@ -68,7 +68,7 @@ struct comp_smoothing_frame
 //! What layer.comp needs to extrapolate a frame.
 struct comp_smoothing_flow
 {
-	//! Flow image per eye, RGBA16F, xy flow in uv, z confidence, in shader read only layout.
+	//! Flow image per eye, RGBA16F, see smooth_resolve.comp, in shader read only layout.
 	VkImageView views[COMP_SMOOTHING_MAX_VIEWS];
 	//! Which of the result slots this is, for comp_smoothing_get_flow_image.
 	uint32_t slot;
@@ -87,9 +87,9 @@ struct comp_smoothing_stats
 	uint64_t frames_dropped; //!< Pushed while the worker was still busy.
 
 	//! Only with XRT_SMOOTHING_DEBUG_STATS=1: look at the flow of the left eye of the last frame.
-	float mean_flow_px; //!< Mean length in luma pixels of flow with confidence over a half.
+	float mean_flow_px; //!< Mean length in luma pixels of the flow where something moves.
 	float max_flow_px;
-	float confident; //!< Share of the flow texels with confidence over a half.
+	float confident; //!< Share of the flow texels where something moves.
 };
 
 /*!

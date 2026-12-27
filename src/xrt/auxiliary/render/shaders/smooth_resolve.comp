@@ -4,9 +4,11 @@
  * Motion smoothing, pass 3: turn the raw flow of the optical flow engine
  * into what layer.comp reads.
  *
- * Output per flow texel: xy is the flow in uv of the newer frame, z is a
- * confidence in [0, 1] and w is the forward-backward error in luma pixels,
- * for debugging.
+ * Output per flow texel, both in uv of the newer frame and scaled by how much
+ * they are trusted: xy is the flow of the texel itself, zw that of the fastest
+ * thing close by that moves over this texel within one more frame interval.
+ * Ahead of a moving thing the texel's own flow is that of the background, so
+ * without zw its front edge stays behind while the rest moves on.
  *
  * The flow goes from the newer frame to the older (re-projected) one, so
  * newer(p) ~ older(p + flow). A thing seen at p now will be at p - flow one
@@ -50,20 +52,17 @@ vec2 bilinear(isampler2D s, vec2 pos)
 	return mix(a, b, f.y);
 }
 
-void main()
+// Flow of a texel in luma pixels, scaled by the confidence in it.
+vec2 trusted_flow(ivec2 p, ivec2 size)
 {
-	ivec2 size = imageSize(dst);
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (p.x >= size.x || p.y >= size.y) {
-		return;
+	vec2 f = fetch(fwd, p);
+	// Nothing moves here, true for most of the picture.
+	if (dot(f, f) < 0.0625) {
+		return vec2(0.0);
 	}
 
-	vec2 luma_size = vec2(size * k_grid);
-	vec2 f = fetch(fwd, p);
-
 	// Where this pixel is in the older image, in flow texels.
-	vec2 pos = vec2(p) + 0.5;
-	vec2 pos_old = pos + f / float(k_grid);
+	vec2 pos_old = vec2(p) + 0.5 + f / float(k_grid);
 	vec2 b = bilinear(bwd, pos_old);
 
 	float err = length(f + b);
@@ -76,5 +75,48 @@ void main()
 	// Very fast things are not tracked reliably, do not guess.
 	conf *= 1.0 - smoothstep(0.5 * k_max_pixels, k_max_pixels, length(f));
 
-	imageStore(dst, p, vec4(f / luma_size, conf, err));
+	return f * conf;
+}
+
+const ivec2 k_dirs[8] = ivec2[](ivec2(1, 0), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 1), //
+                                ivec2(-1, 0), ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1));
+const int k_steps[6] = int[](1, 2, 3, 5, 8, 12);
+
+void main()
+{
+	ivec2 size = imageSize(dst);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= size.x || p.y >= size.y) {
+		return;
+	}
+
+	vec2 own = trusted_flow(p, size);
+	vec2 over = own;
+	float over_len = length(own);
+
+	for (int s = 0; s < 6; s++) {
+		for (int d = 0; d < 8; d++) {
+			ivec2 off = k_dirs[d] * k_steps[s];
+			ivec2 q = p + off;
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+				continue;
+			}
+			vec2 f = trusted_flow(q, size);
+			float len = length(f);
+			if (len <= over_len) {
+				continue;
+			}
+			// A thing at q comes to p after a part t of an interval if q = p + t * f.
+			vec2 ft = f / float(k_grid);
+			float t = clamp(dot(vec2(off), ft) / dot(ft, ft), 0.0, 1.0);
+			// How far apart the samples are is how close it has to pass.
+			if (distance(vec2(off), t * ft) <= 0.75 + 0.35 * float(k_steps[s])) {
+				over = f;
+				over_len = len;
+			}
+		}
+	}
+
+	vec2 luma_size = vec2(size * k_grid);
+	imageStore(dst, p, vec4(own / luma_size, over / luma_size));
 }

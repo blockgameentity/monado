@@ -750,11 +750,11 @@ read_debug_stats(struct comp_smoothing *cs, struct comp_smoothing_stats *stats)
 	float max = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		const uint16_t *t = &cs->dbg_ptr[i * 4];
-		if (half_to_float(t[2]) <= 0.5f) {
-			continue;
-		}
 		float x = half_to_float(t[0]) * lw, y = half_to_float(t[1]) * lh;
 		float len = sqrtf(x * x + y * y);
+		if (len < 0.25f) {
+			continue; // Still, or not trusted.
+		}
 		sum += len;
 		max = len > max ? len : max;
 		conf++;

@@ -447,9 +447,24 @@ vec4 do_projection_uv(vec2 view_uv, uint layer, out vec2 out_uv, out bool covere
 	// Quad and the other layer types never get here.
 	vec2 sample_uv = view_uv;
 	if (LAYER.image_info.flow_image_index != 0xFFFFFFFFu) {
-		vec3 flow = texture(source[LAYER.image_info.flow_image_index], view_uv).xyz;
+		vec4 flow = texture(source[LAYER.image_info.flow_image_index], view_uv);
+		float scale = LAYER.image_info.flow_scale;
+		vec2 step_uv = scale * flow.xy;
+
+		// Something faster may be moving over this spot, see smooth_resolve.comp.
+		// It is here by now if what is that far back does move like that.
+		float over = dot(flow.zw, flow.zw);
+		if (over > dot(flow.xy, flow.xy)) {
+			vec2 there =
+			    texture(source[LAYER.image_info.flow_image_index], view_uv + scale * flow.zw).xy;
+			vec2 diff = there - flow.zw;
+			if (dot(diff, diff) < 0.0625 * over) {
+				step_uv = scale * there;
+			}
+		}
+
 		// Stay inside this view, the image can hold both eyes side by side.
-		sample_uv = clamp(view_uv + LAYER.image_info.flow_scale * flow.z * flow.xy, 0.0, 1.0);
+		sample_uv = clamp(view_uv + step_uv, 0.0, 1.0);
 	}
 
 	// Output view space coordinates, before subimage. Inset layer blend

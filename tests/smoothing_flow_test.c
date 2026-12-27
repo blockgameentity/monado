@@ -476,6 +476,8 @@ struct result
 	float true_mean;                     //!< Mean size of the true flow there, luma pixels.
 	float mae_warp, mae_extrap;          //!< Picture error, 0 to 1, over the middle.
 	float mae_warp_plane, mae_extrap_plane;
+	//! Around the plane's edge: timewarp, each pixel's own flow only, and what layer.comp does.
+	float mae_warp_edge, mae_own_edge, mae_extrap_edge;
 };
 
 static bool
@@ -574,7 +576,7 @@ run_scenario(
 		float fx = (U) * (float)fe.width - 0.5f, fy = (V) * (float)fe.height - 0.5f;                           \
 		int ix = (int)floorf(fx), iy = (int)floorf(fy);                                                        \
 		float ax = fx - (float)ix, ay = fy - (float)iy;                                                        \
-		for (int ch = 0; ch < 3; ch++) {                                                                       \
+		for (int ch = 0; ch < 4; ch++) {                                                                       \
 			float s[4];                                                                                    \
 			for (int i = 0; i < 4; i++) {                                                                  \
 				int cx = ix + (i & 1), cy = iy + (i >> 1);                                             \
@@ -608,12 +610,12 @@ run_scenario(
 			struct xrt_vec3 p0 = {c2.x + sc->speed * t0, c2.y, PLANE_Z};
 			struct xrt_vec2 uv_old = project(sc, p0, t1);
 			float gx = (uv_old.x - u) * luma_w, gy = (uv_old.y - v) * luma_h; // True flow, luma pixels.
-			float g[3];
+			float g[4];
 			FLOW_AT(u, v, g);
 			float ex = g[0] * luma_w - gx, ey = g[1] * luma_h - gy;
 			errs[count++] = sqrtf(ex * ex + ey * ey);
 			true_sum += sqrt((double)(gx * gx + gy * gy));
-			if (g[2] > 0.5f) {
+			if (hypotf(g[0] * luma_w, g[1] * luma_h) >= 0.5f * hypotf(gx, gy)) {
 				conf_count++;
 			}
 		}
@@ -636,18 +638,30 @@ run_scenario(
 	struct xrt_pose p_new = {.orientation = pose_at(sc, t1)}, p_disp = {.orientation = pose_at(sc, t2)};
 	struct xrt_matrix_4x4 m;
 	render_calc_time_warp_matrix(&p_new, &k_fov, &p_disp, &m);
-	double sw = 0, se = 0, swp = 0, sep = 0;
-	uint32_t cnt = 0, cntp = 0;
+	double sw = 0, se = 0, swp = 0, sep = 0, swe = 0, soe = 0, see = 0;
+	uint32_t cnt = 0, cntp = 0, cnte = 0;
 	const uint32_t margin = n / 8;
 	for (uint32_t y = margin; y < n - margin; y++) {
 		for (uint32_t x = margin; x < n - margin; x++) {
 			float u = ((float)x + 0.5f) / (float)n, v = ((float)y + 0.5f) / (float)n;
 			struct xrt_vec2 s = warp_uv(&m, &pre, u, v);
-			float g[3] = {0, 0, 0};
+			float g[4] = {0, 0, 0, 0};
 			FLOW_AT(s.x, s.y, g);
 			// The scale k is what comp_render_cs passes to layer.comp.
 			float lw = sample_luma(new_px, n, s.x, s.y);
-			float le = sample_luma(new_px, n, s.x + k * g[0] * g[2], s.y + k * g[1] * g[2]);
+			float lo = sample_luma(new_px, n, s.x + k * g[0], s.y + k * g[1]);
+			float du = k * g[0], dv = k * g[1];
+			float over = g[2] * g[2] + g[3] * g[3];
+			if (over > g[0] * g[0] + g[1] * g[1]) {
+				float h[4];
+				FLOW_AT(s.x + k * g[2], s.y + k * g[3], h);
+				float ddx = h[0] - g[2], ddy = h[1] - g[3];
+				if (ddx * ddx + ddy * ddy < 0.0625f * over) {
+					du = k * h[0];
+					dv = k * h[1];
+				}
+			}
+			float le = sample_luma(new_px, n, s.x + du, s.y + dv);
 			float lt = luma_of(&truth_px[((size_t)y * n + x) * 4]);
 			sw += fabsf(lw - lt);
 			se += fabsf(le - lt);
@@ -662,10 +676,24 @@ run_scenario(
 				sep += fabsf(le - lt);
 				cntp++;
 			}
+			// A band around the edge, as wide as the plane moves until the next app frame.
+			if (w.z < -0.05f) {
+				float sz = PLANE_Z / w.z;
+				float ex = w.x * sz - sc->speed * t2, ey = w.y * sz;
+				if (fabsf(hypotf(ex, ey) - PLANE_RADIUS) < fmaxf(0.02f, sc->speed * dt)) {
+					swe += fabsf(lw - lt);
+					soe += fabsf(lo - lt);
+					see += fabsf(le - lt);
+					cnte++;
+				}
+			}
 		}
 	}
 	r->mae_warp = (float)(sw / cnt);
 	r->mae_extrap = (float)(se / cnt);
+	r->mae_warp_edge = cnte ? (float)(swe / cnte) : 0;
+	r->mae_own_edge = cnte ? (float)(soe / cnte) : 0;
+	r->mae_extrap_edge = cnte ? (float)(see / cnte) : 0;
 	r->mae_warp_plane = cntp ? (float)(swp / cntp) : 0;
 	r->mae_extrap_plane = cntp ? (float)(sep / cntp) : 0;
 
@@ -770,8 +798,8 @@ main(int argc, char **argv)
 	printf("scene %ux%u px per eye, fov %.0f deg, plane at %.1f m, app 45 Hz, shown 90 Hz (k = 0.5)\n", n, n,
 	       (k_fov.angle_right - k_fov.angle_left) * 57.2958f, -PLANE_Z);
 	printf("flow error in luma pixels (1/4 of the app image), picture error as mean abs luma difference\n\n");
-	printf("%-32s %6s %6s %6s %6s %6s | %8s %8s | %8s %8s\n", "scenario", "true", "epe", "med", "p90", "conf",
-	       "warp", "extrap", "warp-pl", "extr-pl");
+	printf("%-32s %6s %6s %6s %6s %6s | %8s %8s | %8s %8s | %8s %8s %8s\n", "scenario", "true", "epe", "med", "p90", "conf",
+	       "warp", "extrap", "warp-pl", "extr-pl", "warp-ed", "own-ed", "extr-ed");
 
 	int fails = 0;
 	for (size_t i = 0; i < ARRAY_SIZE(scenarios); i++) {
@@ -779,9 +807,10 @@ main(int argc, char **argv)
 		if (!run_scenario(&c, cs, &scenarios[i].sc, n, scenarios[i].compensate, &r)) {
 			return 4;
 		}
-		printf("%-32s %6.2f %6.2f %6.2f %6.2f %5.0f%% | %8.4f %8.4f | %8.4f %8.4f\n", scenarios[i].name,
+		printf("%-32s %6.2f %6.2f %6.2f %6.2f %5.0f%% | %8.4f %8.4f | %8.4f %8.4f | %8.4f %8.4f %8.4f\n", scenarios[i].name,
 		       r.true_mean, r.epe_mean, r.epe_median, r.epe_p90, r.conf_on_plane * 100.f, r.mae_warp,
-		       r.mae_extrap, r.mae_warp_plane, r.mae_extrap_plane);
+		       r.mae_extrap, r.mae_warp_plane, r.mae_extrap_plane, r.mae_warp_edge, r.mae_own_edge,
+		       r.mae_extrap_edge);
 		if (scenarios[i].expect_good && scenarios[i].sc.speed > 0 && !(r.mae_extrap_plane < r.mae_warp_plane)) {
 			printf("  FAIL: extrapolation did not beat timewarp on the plane\n");
 			fails++;

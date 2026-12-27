@@ -399,7 +399,7 @@ smoothing_prepare(struct comp_compositor *c)
 		          c->smoothing_pushed, st.frames_dropped, (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6,
 		          (double)st.resolve_ns * 1e-6);
 		if (st.confident > 0.0f) {
-			COMP_INFO(c, "Motion smoothing: flow %.1f px mean %.1f px max, %.0f%% sure",
+			COMP_INFO(c, "Motion smoothing: flow %.1f px mean %.1f px max, %.0f%% moving",
 			          (double)st.mean_flow_px, (double)st.max_flow_px, (double)st.confident * 100.0);
 		}
 	}
