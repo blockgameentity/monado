@@ -12,6 +12,7 @@
 
 #include "time_utils.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <chrono>
 #include <sstream>
@@ -659,6 +660,68 @@ TEST_CASE("u_pacing_compositor_fake adapts its compositor time to the GPU end")
 	// Never more than 70% of a frame, even if the GPU takes much longer.
 	for (int i = 0; i < 5; i++) {
 		CHECK(run(9'000'000) <= period_ns * 7 / 10);
+	}
+
+	u_pc_destroy(&upc);
+}
+
+TEST_CASE("u_pacing_compositor_fake empties a full queue to the display")
+{
+	const int64_t period_ns = unanoseconds(11111us).count();
+
+	MockClock clock;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(XRT_SUCCESS == u_pc_fake_create(period_ns, clock.now(), &upc));
+	clock.advance(1ms);
+
+	// A FIFO swapchain with two images: a frame gets its image when the one before it goes on screen.
+	const int64_t vblank_ns = clock.now();
+	int64_t flip_ns = vblank_ns;
+	u_pc_update_vblank_from_display_control(upc, vblank_ns);
+
+	// Runs one frame, returns by how many refreshes it was shown too late.
+	auto run = [&](int64_t gpu_ns, int64_t &out_budget_ns) {
+		CompositorPredictions p = beginUpdateAndPredict(upc, clock.now(), nullptr);
+		out_budget_ns = p.desired_present_time_ns - p.wake_up_time_ns;
+		clock.advance_to(p.wake_up_time_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, p.frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, p.frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, p.frame_id, clock.now());
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, p.frame_id, clock.now());
+
+		int64_t start_ns = std::max(clock.now(), flip_ns);
+		int64_t end_ns = start_ns + gpu_ns;
+		int64_t earliest_ns = std::max(end_ns, flip_ns + period_ns / 2);
+		int64_t shown_ns = vblank_ns + (earliest_ns - vblank_ns + period_ns - 1) / period_ns * period_ns;
+
+		clock.advance_to(end_ns);
+		u_pc_info_gpu(upc, p.frame_id, start_ns, end_ns, end_ns);
+		u_pc_update_vblank_from_display_control(upc, flip_ns);
+		flip_ns = shown_ns;
+		return (shown_ns - p.desired_present_time_ns + period_ns / 2) / period_ns;
+	};
+
+	int64_t floor_ns = 0;
+	int64_t budget_ns = 0;
+	for (int i = 0; i < 300; i++) {
+		CHECK(run(300'000, floor_ns) == 0);
+	}
+
+	for (int round = 0; round < 3; round++) {
+		// One frame misses its vblank, those after it queue up behind it.
+		CHECK(run(floor_ns + 1'000'000, budget_ns) == 1);
+		CHECK(run(300'000, budget_ns) == 1);
+
+		int late = 0;
+		for (int i = 0; i < 20; i++) {
+			late += run(300'000, budget_ns) > 0 ? 1 : 0;
+		}
+		CHECK(late < 10);
+
+		for (int i = 0; i < 1000; i++) {
+			CHECK(run(300'000, budget_ns) == 0);
+		}
+		CHECK(budget_ns == floor_ns);
 	}
 
 	u_pc_destroy(&upc);

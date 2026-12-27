@@ -72,6 +72,22 @@ DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 //! This many vblank events in a row have to disagree with the estimate to replace it.
 #define VBLANK_RELOCK_COUNT (10)
 
+//! A frame's GPU work that starts this long after the wake up was held up by something.
+#define QUEUED_MIN_WAIT_NS (U_TIME_1MS_IN_NS)
+
+//! Work that was held up until this close to a vblank waited for the display to release an image.
+#define QUEUED_VBLANK_DISTANCE_NS (750 * U_TIME_1US_IN_NS)
+
+//! This many frames in a row waiting for an image means that the queue to the display is full.
+#define QUEUED_COUNT (4)
+
+//! Frames that were already on their way when the queue got emptied.
+#define DRAIN_IN_FLIGHT_COUNT (8)
+
+//! Frames between two attempts to empty the queue, grows from the first to the second if it does not help.
+#define DRAIN_INTERVAL_MIN (32)
+#define DRAIN_INTERVAL_MAX (8192)
+
 /*
  * Internal helper for keeping track of frame data.
  */
@@ -182,6 +198,21 @@ struct fake_timing
 	//! Has any vblank event been received?
 	bool vblank_locked;
 
+	//! Frames in a row that had to wait for the display to release an image.
+	uint32_t queued_count;
+
+	//! Frames in a row that did not.
+	uint32_t unqueued_count;
+
+	//! Leave out one refresh at the next prediction.
+	bool drain_queue;
+
+	//! Frames since the queue was last emptied, and how many to wait before doing it again.
+	uint32_t drain_since, drain_interval;
+
+	//! Times the queue was emptied since the last summary.
+	uint32_t summary_drained;
+
 	//! This won't run out, trust me.
 	int64_t frame_id_generator;
 
@@ -255,6 +286,12 @@ predict_next_frame_present_time(struct fake_timing *ft, int64_t now_ns)
 	    predicted_present_time_ns > ft->last_predicted_present_time_ns - period_ns / 2) {
 		predicted_present_time_ns += period_ns;
 	}
+
+	// The queued image is shown in the refresh that is left out, so nothing is repeated.
+	if (ft->drain_queue) {
+		predicted_present_time_ns += period_ns;
+		ft->drain_queue = false;
+	}
 	ft->last_predicted_present_time_ns = predicted_present_time_ns;
 
 	return predicted_present_time_ns;
@@ -266,6 +303,69 @@ calc_display_time(struct fake_timing *ft, int64_t present_time_ns)
 	double offset_ms = ft->present_to_display_offset_ms.val;
 	int64_t offset_ns = time_ms_f_to_ns(offset_ms);
 	return present_time_ns + offset_ns;
+}
+
+/*!
+ * With a FIFO swapchain a single frame that misses its vblank leaves the queue
+ * to the display full for good: the frame after it only gets an image at the
+ * vblank it was made for, so it is late as well, and so on. All frames are then
+ * shown one refresh later than predicted and waking up earlier does not help.
+ * Leaving out one refresh empties the queue again.
+ *
+ * Returns true if the timing of this frame says nothing about the time needed.
+ */
+static bool
+check_queue(struct fake_timing *ft, struct frame *f, int64_t gpu_start_ns)
+{
+	if (!ft->vblank_locked || f->when_woke_ns <= 0) {
+		return false;
+	}
+
+	int64_t period_ns = ft->frame_period_ns;
+	int64_t ready_ns =
+	    f->when_woke_ns > f->predicted_wake_up_time_ns ? f->when_woke_ns : f->predicted_wake_up_time_ns;
+	int64_t phase_ns = (gpu_start_ns - ft->last_present_time_ns) % period_ns;
+	if (phase_ns < 0) {
+		phase_ns += period_ns;
+	}
+	int64_t distance_ns = phase_ns < period_ns - phase_ns ? phase_ns : period_ns - phase_ns;
+	bool queued = gpu_start_ns - ready_ns > QUEUED_MIN_WAIT_NS && distance_ns < QUEUED_VBLANK_DISTANCE_NS;
+
+	if (ft->drain_since < UINT32_MAX) {
+		ft->drain_since++;
+	}
+
+	if (!queued) {
+		ft->queued_count = 0;
+		if (++ft->unqueued_count >= DRAIN_INTERVAL_MIN) {
+			ft->drain_interval = DRAIN_INTERVAL_MIN; // It worked.
+		}
+		return false;
+	}
+	ft->unqueued_count = 0;
+	ft->queued_count++;
+
+	if (ft->drain_since <= DRAIN_IN_FLIGHT_COUNT) {
+		ft->queued_count = 0;
+		return true;
+	}
+
+	// It did not help last time: something else ends at the vblank, like the app's GPU work.
+	if (ft->drain_since < ft->drain_interval) {
+		return false;
+	}
+
+	if (ft->queued_count >= QUEUED_COUNT) {
+		ft->drain_queue = true;
+		ft->drain_since = 0;
+		ft->queued_count = 0;
+		ft->summary_drained++;
+		if (ft->drain_interval < DRAIN_INTERVAL_MAX) {
+			ft->drain_interval *= 4;
+		}
+	}
+
+	return true;
 }
 
 /*!
@@ -322,9 +422,12 @@ adapt_comp_time(struct fake_timing *ft, struct frame *f, int64_t gpu_end_ns)
 		ft->summary_late++;
 	}
 	if (ft->summary_frames >= SUMMARY_FRAME_COUNT) {
-		UPC_LOG_I("Compositor time %.2fms (floor %.2f, cap %.2f), %u of %u frames ended after their present time",
-		          time_ns_to_ms_f(ft->comp_time_ns), time_ns_to_ms_f(ft->comp_time_floor_ns),
-		          time_ns_to_ms_f(ft->comp_time_cap_ns), ft->summary_late, ft->summary_frames);
+		UPC_LOG_I(
+		    "Compositor time %.2fms (floor %.2f, cap %.2f), %u of %u frames ended after their present time, "
+		    "emptied the queue %u times",
+		    time_ns_to_ms_f(ft->comp_time_ns), time_ns_to_ms_f(ft->comp_time_floor_ns),
+		    time_ns_to_ms_f(ft->comp_time_cap_ns), ft->summary_late, ft->summary_frames, ft->summary_drained);
+		ft->summary_drained = 0;
 		ft->summary_frames = 0;
 		ft->summary_late = 0;
 	}
@@ -522,7 +625,9 @@ pc_info_gpu(
 	struct frame *f = get_frame_or_null(ft, frame_id);
 	if (f != NULL) {
 		calc_gpu_stats(ft, f, gpu_start_ns, gpu_end_ns);
-		adapt_comp_time(ft, f, gpu_end_ns);
+		if (!check_queue(ft, f, gpu_start_ns)) {
+			adapt_comp_time(ft, f, gpu_end_ns);
+		}
 	}
 
 	if (u_metrics_is_active()) {
@@ -674,6 +779,9 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 	if (ft->comp_time_cap_ns < ft->comp_time_floor_ns) {
 		ft->comp_time_cap_ns = ft->comp_time_floor_ns;
 	}
+
+	ft->drain_since = UINT32_MAX;
+	ft->drain_interval = DRAIN_INTERVAL_MIN;
 
 	// Make the next present time be in the future.
 	ft->last_present_time_ns = now_ns + U_TIME_1MS_IN_NS * 50;
