@@ -656,9 +656,9 @@ TEST_CASE("u_pacing_compositor_fake adapts its compositor time to the GPU end")
 	run(2'000'000, 2'000'000);
 	CHECK(run(2'000'000) >= 4'000'000);
 
-	// Never more than half a frame, even if the GPU takes much longer.
+	// Never more than 70% of a frame, even if the GPU takes much longer.
 	for (int i = 0; i < 5; i++) {
-		CHECK(run(9'000'000) <= period_ns / 2);
+		CHECK(run(9'000'000) <= period_ns * 7 / 10);
 	}
 
 	u_pc_destroy(&upc);

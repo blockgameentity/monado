@@ -58,6 +58,14 @@ DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 //! The compositor time moves this fraction (1/N) towards a lower target each frame.
 #define COMP_TIME_SHRINK_DIVISOR 32
 
+/*!
+ * The most the compositor time grows to. A game's draw can hold up even a
+ * realtime queue: at half a period 4 to 5% of the frames of long VRChat sessions
+ * on an RTX 4090 missed their vblank, most by half a millisecond. In the same
+ * sessions 0.2% needed more than this.
+ */
+#define COMP_TIME_CAP_PERCENT 70
+
 //! Print a one line summary this often, in frames.
 #define SUMMARY_FRAME_COUNT 2048
 
@@ -660,9 +668,9 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 		ft->comp_time_ns = min_comp_time_ns;
 	}
 
-	// The adaptive compositor time starts at the floor and never goes above about half a frame.
+	// The adaptive compositor time starts at the floor and never goes above its share of a frame.
 	ft->comp_time_floor_ns = ft->comp_time_ns;
-	ft->comp_time_cap_ns = estimated_frame_period_ns / 2;
+	ft->comp_time_cap_ns = estimated_frame_period_ns * COMP_TIME_CAP_PERCENT / 100;
 	if (ft->comp_time_cap_ns < ft->comp_time_floor_ns) {
 		ft->comp_time_cap_ns = ft->comp_time_floor_ns;
 	}
