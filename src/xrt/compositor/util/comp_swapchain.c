@@ -289,9 +289,7 @@ image_cleanup(struct vk_bundle *vk, struct comp_swapchain_image *image)
 	 * validation doesn't complain. This is done during image destruction so
 	 * isn't time critical.
 	 */
-	vk_queue_lock(vk->main_queue);
-	vk->vkDeviceWaitIdle(vk->device);
-	vk_queue_unlock(vk->main_queue);
+	vk_device_wait_idle_locked(vk);
 
 	// The field array_size is shared, only reset once both are freed.
 	image_view_array_cleanup(vk, image->array_size, &image->views.alpha);

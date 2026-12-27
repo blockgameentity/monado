@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 
-#define VK_BUNDLE_MAX_QUEUES 4
+#define VK_BUNDLE_MAX_QUEUES 5
 
 /*
  *
@@ -135,6 +135,14 @@ struct vk_bundle
 	 * available. Lives in its own queue family on NVIDIA.
 	 */
 	struct vk_bundle_queue *optical_flow_queue;
+
+	/*!
+	 * @brief Dedicated non-realtime compute queue for motion smoothing.
+	 *
+	 * NULL unless optical flow is enabled and a separate compute-only queue
+	 * family exists; callers fall back to main_queue when NULL.
+	 */
+	struct vk_bundle_queue *smoothing_queue;
 #endif
 
 	struct
@@ -802,6 +810,28 @@ vk_queue_unlock(struct vk_bundle_queue *q)
 {
 	assert(q != NULL);
 	os_mutex_unlock(&q->mutex);
+}
+
+/*!
+ * Lock every active queue in canonical order around vkDeviceWaitIdle so worker
+ * threads submitting to separate queues never need to contend on main_queue's
+ * lock per frame.
+ */
+static inline VkResult
+vk_device_wait_idle_locked(struct vk_bundle *vk)
+{
+	for (uint32_t i = 0; i < VK_BUNDLE_MAX_QUEUES; ++i) {
+		if (vk->queues[i].queue != VK_NULL_HANDLE) {
+			vk_queue_lock(&vk->queues[i]);
+		}
+	}
+	VkResult ret = vk->vkDeviceWaitIdle(vk->device);
+	for (uint32_t i = VK_BUNDLE_MAX_QUEUES; i > 0; --i) {
+		if (vk->queues[i - 1].queue != VK_NULL_HANDLE) {
+			vk_queue_unlock(&vk->queues[i - 1]);
+		}
+	}
+	return ret;
 }
 
 /*!

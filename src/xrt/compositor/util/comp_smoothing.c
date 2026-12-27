@@ -103,7 +103,8 @@ struct comp_smoothing
 	VkCommandBuffer cmd_a, cmd_b, cmd_c;
 	VkFence fence_a, fence_b, fence_c;
 	VkSemaphore sem_a, sem_b;
-	VkQueryPool qp_main, qp_of;
+	VkQueryPool qp_main, qp_of, qp_resolve;
+	uint32_t resolve_ts_bits;
 	float timestamp_period;
 
 	//! Read back the left eye result to log what the flow looks like.
@@ -152,13 +153,20 @@ struct comp_smoothing
  *
  */
 
+static inline struct vk_bundle_queue *
+resolve_queue(const struct vk_bundle *vk)
+{
+	return vk->smoothing_queue != NULL ? vk->smoothing_queue : vk->main_queue;
+}
+
 static VkResult
 create_image(struct comp_smoothing *cs,
              VkFormat format,
              VkExtent2D extent,
              VkImageUsageFlags usage,
              uint32_t of_usage,
-             bool concurrent,
+             const uint32_t *raw_families,
+             uint32_t raw_family_count,
              bool mutable_int,
              const char *name,
              struct image *out)
@@ -166,7 +174,21 @@ create_image(struct comp_smoothing *cs,
 	struct vk_bundle *vk = cs->vk;
 	VkResult ret;
 
-	uint32_t families[2] = {vk->main_queue->family_index, vk->optical_flow_queue->family_index};
+	uint32_t families[3];
+	uint32_t family_count = 0;
+	for (uint32_t i = 0; i < raw_family_count; i++) {
+		bool dup = false;
+		for (uint32_t j = 0; j < family_count; j++) {
+			if (families[j] == raw_families[i]) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			families[family_count++] = raw_families[i];
+		}
+	}
+	const bool concurrent = family_count > 1;
 
 	VkOpticalFlowImageFormatInfoNV of_info = {
 	    .sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_IMAGE_FORMAT_INFO_NV,
@@ -186,7 +208,7 @@ create_image(struct comp_smoothing *cs,
 	    .tiling = VK_IMAGE_TILING_OPTIMAL,
 	    .usage = usage,
 	    .sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
-	    .queueFamilyIndexCount = concurrent ? 2 : 0,
+	    .queueFamilyIndexCount = concurrent ? family_count : 0,
 	    .pQueueFamilyIndices = concurrent ? families : NULL,
 	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 	};
@@ -409,43 +431,24 @@ create_session(struct comp_smoothing *cs, struct view_resources *v)
 }
 
 static VkResult
-init_image_layouts(struct comp_smoothing *cs)
+transition_images_to_general(struct vk_bundle *vk,
+                             struct vk_bundle_queue *q,
+                             VkCommandPool pool,
+                             VkCommandBuffer cmd,
+                             struct image *const *imgs,
+                             uint32_t n)
 {
-	struct vk_bundle *vk = cs->vk;
 	VkResult ret;
 
-	VkCommandBufferAllocateInfo ai = {
-	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-	    .commandPool = cs->pool_a,
-	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-	    .commandBufferCount = 1,
-	};
-	VkCommandBuffer cmd;
-	ret = vk->vkAllocateCommandBuffers(vk->device, &ai, &cmd);
-	VK_CHK_AND_RET(ret, "vkAllocateCommandBuffers");
-
+	vk->vkResetCommandPool(vk->device, pool, 0);
 	VkCommandBufferBeginInfo bi = {
 	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
 	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 	};
-	vk->vkBeginCommandBuffer(cmd, &bi);
+	ret = vk->vkBeginCommandBuffer(cmd, &bi);
+	VK_CHK_AND_RET(ret, "vkBeginCommandBuffer");
 
 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-	struct image *all[64];
-	uint32_t n = 0;
-	for (uint32_t i = 0; i < cs->view_count; i++) {
-		struct view_resources *v = &cs->v[i];
-		all[n++] = &v->luma[0];
-		all[n++] = &v->luma[1];
-		all[n++] = &v->ref;
-		all[n++] = &v->fwd;
-		all[n++] = &v->bwd;
-		for (uint32_t s = 0; s < SLOTS; s++) {
-			all[n++] = &v->out[s];
-		}
-	}
-
 	for (uint32_t i = 0; i < n; i++) {
 		VkImageMemoryBarrier b = {
 		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -455,7 +458,7 @@ init_image_layouts(struct comp_smoothing *cs)
 		    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		    .image = all[i]->image,
+		    .image = imgs[i]->image,
 		    .subresourceRange = range,
 		};
 		vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -469,15 +472,43 @@ init_image_layouts(struct comp_smoothing *cs)
 	    .commandBufferCount = 1,
 	    .pCommandBuffers = &cmd,
 	};
-	vk_queue_lock(vk->main_queue);
-	ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &si, VK_NULL_HANDLE);
+	vk_queue_lock(q);
+	ret = vk->vkQueueSubmit(q->queue, 1, &si, VK_NULL_HANDLE);
 	if (ret == VK_SUCCESS) {
-		ret = vk->vkQueueWaitIdle(vk->main_queue->queue);
+		ret = vk->vkQueueWaitIdle(q->queue);
 	}
-	vk_queue_unlock(vk->main_queue);
+	vk_queue_unlock(q);
 	VK_CHK_AND_RET(ret, "init submit");
 
-	vk->vkResetCommandPool(vk->device, cs->pool_a, 0);
+	vk->vkResetCommandPool(vk->device, pool, 0);
+	return VK_SUCCESS;
+}
+
+static VkResult
+init_image_layouts(struct comp_smoothing *cs)
+{
+	struct vk_bundle *vk = cs->vk;
+	struct image *main_imgs[64];
+	struct image *flow_imgs[16];
+	uint32_t n_main = 0, n_flow = 0;
+
+	for (uint32_t i = 0; i < cs->view_count; i++) {
+		struct view_resources *v = &cs->v[i];
+		main_imgs[n_main++] = &v->luma[0];
+		main_imgs[n_main++] = &v->luma[1];
+		main_imgs[n_main++] = &v->ref;
+		for (uint32_t s = 0; s < SLOTS; s++) {
+			main_imgs[n_main++] = &v->out[s];
+		}
+		flow_imgs[n_flow++] = &v->fwd;
+		flow_imgs[n_flow++] = &v->bwd;
+	}
+
+	VkResult ret = transition_images_to_general(vk, vk->main_queue, cs->pool_a, cs->cmd_a, main_imgs, n_main);
+	VK_CHK_AND_RET(ret, "init main images");
+
+	ret = transition_images_to_general(vk, resolve_queue(vk), cs->pool_c, cs->cmd_c, flow_imgs, n_flow);
+	VK_CHK_AND_RET(ret, "init flow images");
 	return VK_SUCCESS;
 }
 
@@ -501,31 +532,36 @@ size_and_create_images(struct comp_smoothing *cs, VkExtent2D extent, uint32_t vi
 	const VkImageUsageFlags out_usage =
 	    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
+	struct vk_bundle_queue *rq = resolve_queue(vk);
+	const uint32_t luma_families[2] = {vk->main_queue->family_index, vk->optical_flow_queue->family_index};
+	const uint32_t flow_families[2] = {rq->family_index, vk->optical_flow_queue->family_index};
+	const uint32_t out_families[2] = {vk->main_queue->family_index, rq->family_index};
+
 	for (uint32_t i = 0; i < cs->view_count; i++) {
 		struct view_resources *v = &cs->v[i];
 		const uint32_t in = VK_OPTICAL_FLOW_USAGE_INPUT_BIT_NV;
 
-		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth luma0",
-		                   &v->luma[0]);
+		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, luma_families, 2, false,
+		                   "smooth luma0", &v->luma[0]);
 		VK_CHK_AND_RET(ret, "create luma0");
-		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth luma1",
-		                   &v->luma[1]);
+		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, luma_families, 2, false,
+		                   "smooth luma1", &v->luma[1]);
 		VK_CHK_AND_RET(ret, "create luma1");
-		ret =
-		    create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, true, false, "smooth ref", &v->ref);
+		ret = create_image(cs, LUMA_FORMAT, cs->luma_extent, luma_usage, in, luma_families, 2, false,
+		                   "smooth ref", &v->ref);
 		VK_CHK_AND_RET(ret, "create ref");
 
 		const uint32_t out = VK_OPTICAL_FLOW_USAGE_OUTPUT_BIT_NV;
-		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, true, true,
-		                   "smooth fwd", &v->fwd);
+		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, flow_families, 2,
+		                   true, "smooth fwd", &v->fwd);
 		VK_CHK_AND_RET(ret, "create fwd");
-		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, true, true,
-		                   "smooth bwd", &v->bwd);
+		ret = create_image(cs, VK_FORMAT_R16G16_S10_5_NV, cs->flow_extent, flow_usage, out, flow_families, 2,
+		                   true, "smooth bwd", &v->bwd);
 		VK_CHK_AND_RET(ret, "create bwd");
 
 		for (uint32_t s = 0; s < SLOTS; s++) {
-			ret = create_image(cs, OUT_FORMAT, cs->flow_extent, out_usage, 0, false, false, "smooth out",
-			                   &v->out[s]);
+			ret = create_image(cs, OUT_FORMAT, cs->flow_extent, out_usage, 0, out_families, 2, false,
+			                   "smooth out", &v->out[s]);
 			VK_CHK_AND_RET(ret, "create out");
 		}
 
@@ -640,12 +676,9 @@ record_and_submit_flow(struct comp_smoothing *cs, uint32_t cur_luma)
 	    .pSignalSemaphores = &cs->sem_b,
 	};
 	vk->vkResetFences(vk->device, 1, &cs->fence_b);
-	// Also the main queue's lock: others hold only that one around vkDeviceWaitIdle, which covers all queues.
-	vk_queue_lock(vk->main_queue);
 	vk_queue_lock(vk->optical_flow_queue);
 	ret = vk->vkQueueSubmit(vk->optical_flow_queue->queue, 1, &si, cs->fence_b);
 	vk_queue_unlock(vk->optical_flow_queue);
-	vk_queue_unlock(vk->main_queue);
 	VK_CHK_AND_RET(ret, "submit flow");
 
 	// Not ahead of the flow, a semaphore wait on the main queue would hold up the compositor.
@@ -690,7 +723,8 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 	};
 	vk->vkBeginCommandBuffer(cs->cmd_c, &bi);
-	vk->vkCmdWriteTimestamp(cs->cmd_c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, cs->qp_main, 2);
+	vk->vkCmdResetQueryPool(cs->cmd_c, cs->qp_resolve, 0, 2);
+	vk->vkCmdWriteTimestamp(cs->cmd_c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, cs->qp_resolve, 0);
 	vk->vkCmdBindPipeline(cs->cmd_c, VK_PIPELINE_BIND_POINT_COMPUTE, cs->resolve_pipe);
 	for (uint32_t i = 0; i < cs->view_count; i++) {
 		struct view_resources *v = &cs->v[i];
@@ -709,7 +743,7 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 		               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 		               VK_ACCESS_SHADER_READ_BIT);
 	}
-	vk->vkCmdWriteTimestamp(cs->cmd_c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, cs->qp_main, 3);
+	vk->vkCmdWriteTimestamp(cs->cmd_c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, cs->qp_resolve, 1);
 
 	if (cs->debug_stats) {
 		VkImage img = cs->v[0].out[slot].image;
@@ -738,10 +772,11 @@ record_and_submit_resolve(struct comp_smoothing *cs, uint32_t slot)
 	    .commandBufferCount = 1,
 	    .pCommandBuffers = &cs->cmd_c,
 	};
+	struct vk_bundle_queue *rq = resolve_queue(vk);
 	vk->vkResetFences(vk->device, 1, &cs->fence_c);
-	vk_queue_lock(vk->main_queue);
-	ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &si, cs->fence_c);
-	vk_queue_unlock(vk->main_queue);
+	vk_queue_lock(rq);
+	ret = vk->vkQueueSubmit(rq->queue, 1, &si, cs->fence_c);
+	vk_queue_unlock(rq);
 	VK_CHK_AND_RET(ret, "submit resolve");
 
 	ret = vk->vkWaitForFences(vk->device, 1, &cs->fence_c, VK_TRUE, UINT64_MAX);
@@ -777,18 +812,21 @@ static void
 read_timestamps(struct comp_smoothing *cs, bool with_flow, struct comp_smoothing_stats *stats)
 {
 	struct vk_bundle *vk = cs->vk;
-	uint64_t main[4] = {0};
+	uint64_t main_ts[2] = {0};
 	uint64_t of[2] = {0};
+	uint64_t res_ts[2] = {0};
 	const uint32_t bits = vk->features.timestamp_valid_bits;
 
-	vk->vkGetQueryPoolResults(vk->device, cs->qp_main, 0, with_flow ? 4 : 2, sizeof(main), main, sizeof(uint64_t),
+	vk->vkGetQueryPoolResults(vk->device, cs->qp_main, 0, 2, sizeof(main_ts), main_ts, sizeof(uint64_t),
 	                          VK_QUERY_RESULT_64_BIT);
-	stats->prep_ns = ts_delta_ns(cs, main[0], main[1], bits);
+	stats->prep_ns = ts_delta_ns(cs, main_ts[0], main_ts[1], bits);
 	if (with_flow) {
 		vk->vkGetQueryPoolResults(vk->device, cs->qp_of, 0, 2, sizeof(of), of, sizeof(uint64_t),
 		                          VK_QUERY_RESULT_64_BIT);
+		vk->vkGetQueryPoolResults(vk->device, cs->qp_resolve, 0, 2, sizeof(res_ts), res_ts, sizeof(uint64_t),
+		                          VK_QUERY_RESULT_64_BIT);
 		stats->flow_ns = ts_delta_ns(cs, of[0], of[1], 64);
-		stats->resolve_ns = ts_delta_ns(cs, main[2], main[3], bits);
+		stats->resolve_ns = ts_delta_ns(cs, res_ts[0], res_ts[1], cs->resolve_ts_bits);
 	}
 }
 
@@ -925,6 +963,18 @@ comp_smoothing_create(struct vk_bundle *vk,
 	vk->vkGetPhysicalDeviceProperties(vk->physical_device, &props);
 	cs->timestamp_period = props.limits.timestampPeriod;
 
+	struct vk_bundle_queue *rq = resolve_queue(vk);
+	cs->resolve_ts_bits = vk->features.timestamp_valid_bits;
+	{
+		VkQueueFamilyProperties *qprops = NULL;
+		uint32_t qcount = 0;
+		vk_get_physical_device_queue_family_properties(vk, vk->physical_device, &qcount, &qprops);
+		if (qprops != NULL && rq->family_index < qcount) {
+			cs->resolve_ts_bits = qprops[rq->family_index].timestampValidBits;
+		}
+		free(qprops);
+	}
+
 	VkResult ret = create_pipelines(cs, shaders);
 	if (ret != VK_SUCCESS) {
 		goto err;
@@ -936,6 +986,7 @@ comp_smoothing_create(struct vk_bundle *vk,
 	};
 	ret = vk->vkCreateCommandPool(vk->device, &cp, NULL, &cs->pool_a);
 	VK_CHK_WITH_GOTO(ret, "vkCreateCommandPool", err);
+	cp.queueFamilyIndex = rq->family_index;
 	ret = vk->vkCreateCommandPool(vk->device, &cp, NULL, &cs->pool_c);
 	VK_CHK_WITH_GOTO(ret, "vkCreateCommandPool", err);
 	cp.queueFamilyIndex = vk->optical_flow_queue->family_index;
@@ -975,12 +1026,13 @@ comp_smoothing_create(struct vk_bundle *vk,
 	VkQueryPoolCreateInfo qi = {
 	    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
-	    .queryCount = 4,
+	    .queryCount = 2,
 	};
 	ret = vk->vkCreateQueryPool(vk->device, &qi, NULL, &cs->qp_main);
 	VK_CHK_WITH_GOTO(ret, "vkCreateQueryPool", err);
-	qi.queryCount = 2;
 	ret = vk->vkCreateQueryPool(vk->device, &qi, NULL, &cs->qp_of);
+	VK_CHK_WITH_GOTO(ret, "vkCreateQueryPool", err);
+	ret = vk->vkCreateQueryPool(vk->device, &qi, NULL, &cs->qp_resolve);
 	VK_CHK_WITH_GOTO(ret, "vkCreateQueryPool", err);
 
 	ret = size_and_create_images(cs, extent, view_count);
@@ -992,7 +1044,8 @@ comp_smoothing_create(struct vk_bundle *vk,
 	os_thread_helper_init(&cs->thread);
 	os_thread_helper_start(&cs->thread, worker_run, cs);
 
-	VK_INFO(vk, "Motion smoothing is on (reduction %u).", cs->reduction);
+	VK_INFO(vk, "Motion smoothing is on (reduction %u, resolve on %s queue).", cs->reduction,
+	        vk->smoothing_queue != NULL ? "async compute" : "main");
 	return cs;
 
 err:
@@ -1015,9 +1068,7 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 		os_mutex_destroy(&cs->res.lock);
 	}
 
-	vk_queue_lock(vk->main_queue);
-	vk->vkDeviceWaitIdle(vk->device);
-	vk_queue_unlock(vk->main_queue);
+	vk_device_wait_idle_locked(vk);
 
 	for (uint32_t i = 0; i < COMP_SMOOTHING_MAX_VIEWS; i++) {
 		struct view_resources *v = &cs->v[i];
@@ -1041,6 +1092,7 @@ comp_smoothing_destroy(struct comp_smoothing **cs_ptr)
 	DF(Memory, cs->dbg_mem);
 	D(QueryPool, cs->qp_main);
 	D(QueryPool, cs->qp_of);
+	D(QueryPool, cs->qp_resolve);
 	D(Semaphore, cs->sem_a);
 	D(Semaphore, cs->sem_b);
 	D(Fence, cs->fence_a);
@@ -1097,7 +1149,7 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 	};
 	vk->vkBeginCommandBuffer(cs->cmd_a, &bi);
-	vk->vkCmdResetQueryPool(cs->cmd_a, cs->qp_main, 0, 4);
+	vk->vkCmdResetQueryPool(cs->cmd_a, cs->qp_main, 0, 2);
 	vk->vkCmdResetQueryPool(cs->cmd_a, cs->qp_of, 0, 2);
 	vk->vkCmdWriteTimestamp(cs->cmd_a, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, cs->qp_main, 0);
 

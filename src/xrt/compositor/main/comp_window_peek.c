@@ -270,9 +270,7 @@ comp_window_peek_destroy(struct comp_window_peek **w_ptr)
 
 	struct vk_bundle *vk = get_vk(w);
 
-	vk_queue_lock(vk->main_queue);
-	vk->vkDeviceWaitIdle(vk->device);
-	vk_queue_unlock(vk->main_queue);
+	vk_device_wait_idle_locked(vk);
 
 	vk_cmd_pool_lock(&w->pool);
 	vk->vkFreeCommandBuffers(vk->device, w->pool.pool, 1, &w->cmd);

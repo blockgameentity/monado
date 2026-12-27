@@ -1051,12 +1051,23 @@ vk_create_device(struct vk_bundle *vk,
 	// Optical flow queue, in its own family on NVIDIA. Without it the
 	// feature is unusable, so turn the feature off again.
 	struct vk_queue_pair optical_flow_queue = VK_NULL_QUEUE_PAIR;
+	struct vk_queue_pair smoothing_queue = VK_NULL_QUEUE_PAIR;
 	if (vk->features.optical_flow) {
 		struct vk_queue_family of_queue_family = {0};
 		VkResult of_ret =
 		    vk_queue_family_find_and_avoid_graphics(vk, VK_QUEUE_OPTICAL_FLOW_BIT_NV, &of_queue_family);
 		if (of_ret == VK_SUCCESS) {
 			optical_flow_queue = vk_queue_builder_add(&builder, of_queue_family.family_index);
+			// Separate non-realtime compute queue for motion-smoothing resolve so the
+			// worker neither contends on main_queue nor triggers RT runlist restarts.
+			if (!only_compute) {
+				struct vk_queue_family smoothing_queue_family = {0};
+				if (vk_queue_family_find_and_avoid_graphics(vk, VK_QUEUE_COMPUTE_BIT,
+				                                            &smoothing_queue_family) == VK_SUCCESS) {
+					smoothing_queue =
+					    vk_queue_builder_add(&builder, smoothing_queue_family.family_index);
+				}
+			}
 		} else {
 			vk->features.optical_flow = false;
 			device_features.optical_flow = false;
@@ -1316,6 +1327,7 @@ vk_create_device(struct vk_bundle *vk,
 
 #if defined(VK_NV_optical_flow)
 	vk->optical_flow_queue = vk_insert_get_queue(vk, &optical_flow_queue);
+	vk->smoothing_queue = vk_insert_get_queue(vk, &smoothing_queue);
 	if (vk->has_NV_optical_flow && !vk->features.optical_flow) {
 		VK_INFO(vk, "VK_NV_optical_flow is enabled but unusable (feature or queue missing).");
 	}
