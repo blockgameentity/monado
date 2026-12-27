@@ -78,6 +78,8 @@ struct Result
 struct Work
 {
 	int64_t cpu, draw, gpu;
+	//! After delivering, before asking for the next frame. Game logic in Unity.
+	int64_t after = 0;
 };
 
 using WorkFn = std::function<Work(int frame)>;
@@ -199,7 +201,7 @@ simulate(WorkFn work_fn, int app_frames, bool pipelined = false)
 					gpu_free = gpu_complete;
 					r.frames++;
 					r.mean_latency_ms += (double)(disp - woke) / MS;
-					auto commit = [&, id, disp, gpu_complete]() {
+					auto commit = [&, id, disp, gpu_complete, w]() {
 						waiter_busy = true;
 						at(std::max(now, gpu_complete), [&, id, disp]() {
 							u_pa_mark_gpu_done(upa, id, now);
@@ -213,7 +215,7 @@ simulate(WorkFn work_fn, int app_frames, bool pipelined = false)
 						if (pipelined) {
 							draw_next();
 						} else {
-							at(now, app_wait_frame);
+							at(now + w.after, app_wait_frame);
 						}
 					};
 					if (waiter_busy) {
@@ -414,6 +416,57 @@ TEST_CASE("app pacer throughput")
 			       ms, sd, r.shown_fps(), 100.0 * r.held[1] / n, 100.0 * r.held[2] / n,
 			       100.0 * (r.held[3] + r.held[4]) / n, 100.0 * r.shown0 / r.frames, r.mean_latency_ms);
 		}
+	}
+	// Like VRChat: half of the loop is game logic after the frame was delivered,
+	// so the frame's own work is well below a period even if the loop is not.
+	for (double ms : {8.0, 10.5, 11.4, 12.0, 13.0, 15.0, 18.0, 21.0}) {
+		for (double sd : {0.3, 1.5}) {
+			std::normal_distribution<double> d(ms, sd);
+			Result r = simulate(
+			    [&](int) {
+				    int64_t loop = (int64_t)(std::max(1.0, d(rng)) * MS);
+				    return Work{MS / 100, loop * 4 / 10, 5 * MS, loop * 6 / 10};
+			    },
+			    6000);
+			int n = r.held[1] + r.held[2] + r.held[3] + r.held[4];
+			printf("logic after, loop %4.1f+-%.1f: %5.1f new fps, on screen 1x %5.1f%% 2x %5.1f%% 3+x %4.1f%%, "
+			       "never shown %4.1f%%, late %4.1f%%, wake to display %5.1f ms\n",
+			       ms, sd, r.shown_fps(), 100.0 * r.held[1] / n, 100.0 * r.held[2] / n,
+			       100.0 * (r.held[3] + r.held[4]) / n, 100.0 * r.shown0 / r.frames, 100.0 * r.late / r.frames,
+			       r.mean_latency_ms);
+			CHECK(r.shown_fps() > 0.88 * std::min(90.0, 1000.0 / ms));
+			CHECK(r.shown0 < r.frames / 100);
+		}
+	}
+	// A hitch must not leave a fast app rushed, that only adds latency.
+	{
+		Result r = simulate(
+		    [&](int i) {
+			    return Work{MS / 100, 3 * MS, 5 * MS, i >= 1000 && i < 1010 ? 60 * MS : 5 * MS};
+		    },
+		    6000);
+		printf("logic after, 8 ms with a hitch: %5.1f new fps, wake to display %5.1f ms\n", r.shown_fps(),
+		       r.mean_latency_ms);
+		CHECK(r.shown_fps() > 89.0);
+		CHECK(r.mean_latency_ms < 32.0);
+	}
+	// A recording, for comparing by hand: lines of cpu draw gpu after, in ns.
+	if (const char *path = getenv("PACING_REPLAY")) {
+		std::vector<Work> w;
+		FILE *f = fopen(path, "r");
+		REQUIRE(f != nullptr);
+		long long a, b, c, e;
+		while (fscanf(f, "%lld %lld %lld %lld", &a, &b, &c, &e) == 4) {
+			w.push_back({a, b, c, e});
+		}
+		fclose(f);
+		Result r = simulate([&](int i) { return w[i]; }, (int)w.size());
+		int n = r.held[1] + r.held[2] + r.held[3] + r.held[4];
+		printf("REPLAY %s: %d frames, %5.1f new fps, on screen 1x %5.1f%% 2x %5.1f%% 3+x %4.1f%%, never shown "
+		       "%4.1f%%, late %4.1f%%, wake to display %5.1f ms, slept %4.1f ms\n",
+		       path, r.frames, r.shown_fps(), 100.0 * r.held[1] / n, 100.0 * r.held[2] / n,
+		       100.0 * (r.held[3] + r.held[4]) / n, 100.0 * r.shown0 / r.frames, 100.0 * r.late / r.frames,
+		       r.mean_latency_ms, r.mean_sleep_ms);
 	}
 	// Two stages of less than a period each, overlapped: keeps up, must not be rushed.
 	for (double ms : {6.0, 8.0, 10.0}) {

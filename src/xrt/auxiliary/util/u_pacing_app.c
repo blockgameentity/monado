@@ -79,6 +79,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
  */
 #define TOTAL_COUNT 64
 #define TOTAL_SKIPPED 3
+//! An app is behind when its loop is longer than a display period by this part of one.
+#define BEHIND_MARGIN_DIVISOR 32
+
 //! Frames needed before the median says anything.
 #define TOTAL_MIN_FILLED (TOTAL_SKIPPED + 1)
 
@@ -290,21 +293,32 @@ last_return_predicted_display(const struct pacing_app *pa)
 }
 
 /*!
- * Is the app's own frame longer than a display period? Then sleeping until its
- * slot is time it needs: skipping a slot costs a refresh, sleeping up to the
- * slot after that costs another part of one, every time. Both the frame's work
- * and the app's loop have to be longer, so neither a fast app that was blocked
- * nor one that overlaps its frames is rushed.
+ * Does the app need longer than a display period to come back for the next
+ * frame? Then sleeping until its slot is time it needs: skipping a slot costs a
+ * refresh, sleeping up to the slot after that costs another part of one, every
+ * time.
+ *
+ * The loop says so. The frame's own work, begin to delivered, misses what games
+ * do after it: half of VRChat's loop is game logic between delivering a
+ * frame and waiting for the next one, a 15 ms loop was held at 45 fps.
+ *
+ * An app that is fast enough but gets blocked on its previous frame loops once
+ * per period, the margin keeps it from being rushed for good after a hitch.
  */
 static bool
 is_behind(const struct pacing_app *pa)
 {
 	int64_t display_period_ns = display_period(pa);
 
-	return display_period_ns > 0 && // Not known before the first pa_info.
-	       debug_get_bool_option_use_min_frame_period() &&               //
-	       pa->app.cpu_time_ns + pa->app.draw_time_ns > display_period_ns && //
-	       pa->loop_ns > display_period_ns;
+	if (display_period_ns <= 0 || !debug_get_bool_option_use_min_frame_period()) {
+		return false; // The period is not known before the first pa_info.
+	}
+
+	// The frame's own work being too long as well leaves no doubt.
+	bool work_is_longer = pa->app.cpu_time_ns + pa->app.draw_time_ns > display_period_ns;
+	int64_t margin_ns = work_is_longer ? 0 : display_period_ns / BEHIND_MARGIN_DIVISOR;
+
+	return pa->loop_ns > display_period_ns + margin_ns;
 }
 
 static int64_t
