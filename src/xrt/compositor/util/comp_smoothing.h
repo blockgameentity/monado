@@ -20,8 +20,8 @@
  *   2. (optical flow queue) flow in both directions between the two.
  *   3. (main queue) check forward against backward flow and write what
  *      layer.comp reads, see smooth_resolve.comp.
- * The compositor never waits for any of it. If a result is not ready it
- * shows the normal re-projected frame.
+ * The compositor never waits for any of it. If a result is not ready it goes
+ * on with that of the frame before: things rarely stop within one frame.
  */
 
 #pragma once
@@ -72,6 +72,10 @@ struct comp_smoothing_flow
 	VkImageView views[COMP_SMOOTHING_MAX_VIEWS];
 	//! Which of the result slots this is, for comp_smoothing_get_flow_image.
 	uint32_t slot;
+	//! The frame this is the flow of, and the poses it was rendered with.
+	int64_t key;
+	struct xrt_pose poses[COMP_SMOOTHING_MAX_VIEWS];
+	struct xrt_fov fovs[COMP_SMOOTHING_MAX_VIEWS];
 	//! Time of the frame this is the flow of, and of the one before it.
 	int64_t time_ns;
 	int64_t prev_time_ns;
@@ -127,7 +131,8 @@ bool
 comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame *frame);
 
 /*!
- * Get the newest finished flow if it is the one of @p key.
+ * Get the newest finished flow. It is that of an older frame than the one
+ * shown when the GPU or CPU was too busy, compare the key.
  *
  * The images stay valid until the second call to comp_smoothing_get after
  * this one that came back with a different slot, that is there are always
@@ -135,7 +140,7 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
  * the last two.
  */
 bool
-comp_smoothing_get(struct comp_smoothing *cs, int64_t key, struct comp_smoothing_flow *out_flow);
+comp_smoothing_get(struct comp_smoothing *cs, struct comp_smoothing_flow *out_flow);
 
 /*!
  * Has the GPU finished reading the images of the last push? Does not block.

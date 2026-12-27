@@ -392,43 +392,52 @@ smoothing_prepare(struct comp_compositor *c)
 		comp_smoothing_get_stats(c->smoothing, &st);
 		COMP_INFO(c,
 		          "Motion smoothing: %" PRIu64 " ticks, %" PRIu64 " extrapolated (mean k %.2f), %" PRIu64
-		          " app frames, %" PRIu64
+		          " of them with older motion, %" PRIu64 " repeats without, %" PRIu64 " app frames, %" PRIu64
 		          " skipped, GPU per app frame: prep %.3f ms, flow %.3f ms, resolve %.3f ms",
 		          c->smoothing_ticks, c->smoothing_extrapolated,
 		          c->smoothing_extrapolated ? c->smoothing_k_sum / (double)c->smoothing_extrapolated : 0.0,
-		          c->smoothing_pushed, st.frames_dropped, (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6,
-		          (double)st.resolve_ns * 1e-6);
+		          c->smoothing_older, c->smoothing_missing, c->smoothing_pushed, st.frames_dropped,
+		          (double)st.prep_ns * 1e-6, (double)st.flow_ns * 1e-6, (double)st.resolve_ns * 1e-6);
 		if (st.confident > 0.0f) {
 			COMP_INFO(c, "Motion smoothing: flow %.1f px mean %.1f px max, %.0f%% moving",
 			          (double)st.mean_flow_px, (double)st.max_flow_px, (double)st.confident * 100.0);
 		}
 	}
 
-	struct comp_smoothing_flow flow;
-	if (!comp_smoothing_get(c->smoothing, smoothing_layer_key(layer), &flow)) {
+	// How long after the app frame's own time it is shown now. Usually zero the first time.
+	const int64_t frame_ns = layer->data.timestamp;
+	const int64_t late_ns = c->frame.waited.predicted_display_time_ns - frame_ns;
+	if (late_ns < U_TIME_1MS_IN_NS / 2) {
 		return true;
 	}
 
-	// The app frame's interval and how long after the frame's time this one is shown.
+	struct comp_smoothing_flow flow = {0};
+	const bool got = comp_smoothing_get(c->smoothing, &flow);
+	const bool same = got && flow.key == smoothing_layer_key(layer);
+
+	// The interval the flow is over, and how much older than the frame shown its own one is.
 	const int64_t interval_ns = flow.time_ns - flow.prev_time_ns;
-	if (interval_ns < 2 * U_TIME_1MS_IN_NS || interval_ns > COMP_SMOOTHING_MAX_INTERVAL_NS) {
+	const int64_t lead_ns = same ? 0 : frame_ns - flow.time_ns;
+	if (!got || lead_ns < 0 || lead_ns > COMP_SMOOTHING_MAX_INTERVAL_NS || //
+	    interval_ns < 2 * U_TIME_1MS_IN_NS || interval_ns > COMP_SMOOTHING_MAX_INTERVAL_NS) {
+		c->smoothing_missing++;
 		return true;
 	}
-	const int64_t display_ns = c->frame.waited.predicted_display_time_ns;
-	const float k = (float)(display_ns - flow.time_ns) / (float)interval_ns;
+	const float k = (float)late_ns / (float)interval_ns;
 
 	// Do not follow a stuck app forever. Stay there instead of fading out: that
 	// would move everything backwards, seen as a wobble whenever the app is late.
 	const float scale = k < 1.0f ? k : 1.0f;
-	if (scale < 0.05f) {
-		return true;
-	}
 
 	for (uint32_t v = 0; v < 2; v++) {
 		layer->smoothing.flow[v] = flow.views[v];
+		layer->smoothing.poses[v] = flow.poses[v];
+		layer->smoothing.fovs[v] = flow.fovs[v];
 	}
 	layer->smoothing.scale = scale;
+	layer->smoothing.lead = (float)lead_ns / (float)interval_ns;
 	c->smoothing_extrapolated++;
+	c->smoothing_older += same ? 0 : 1;
 	c->smoothing_k_sum += k;
 	return true;
 }
@@ -450,9 +459,6 @@ smoothing_push(struct comp_compositor *c)
 	if (key == c->smoothing_last_key) {
 		return;
 	}
-	// Whatever happens, this frame's images are only good for a short time.
-	c->smoothing_last_key = key;
-
 	struct comp_smoothing_frame frame = {
 	    .key = key,
 	    .time_ns = layer->data.timestamp,
@@ -478,7 +484,9 @@ smoothing_push(struct comp_compositor *c)
 		out->fov = vd->fov;
 	}
 
+	// If the one before is still being worked on, try again should this one be shown once more.
 	if (comp_smoothing_push(c->smoothing, &frame)) {
+		c->smoothing_last_key = key;
 		c->smoothing_pushed++;
 		// The app may destroy its swapchains while the GPU still reads them.
 		for (uint32_t v = 0; v < 2; v++) {

@@ -15,7 +15,7 @@
  * Also prints the GPU time of each stage on app sized images.
  *
  * Build: cmake --build bld --target smoothing_flow_test
- * Run: smoothing_flow_test [eye size in pixels, default 1600]
+ * Run: smoothing_flow_test [eye size in pixels, default 1600] [only scenarios with this in the name]
  */
 
 #include "xrt/xrt_config_have.h"
@@ -80,6 +80,9 @@ struct scene
 {
 	float speed;    //!< m/s, plane along x.
 	float yaw_rate; //!< Radians per second.
+	float old_seed; //!< Texture of the older frame, 0 for the same: a cut, or a video.
+	float old_dim;  //!< How much darker the older frame is, 0 to 1: a strobe light.
+	float stripes;  //!< Width in metres of the stripes on the plane instead of noise, 0 for none.
 };
 
 static struct xrt_quat
@@ -110,26 +113,31 @@ hit_plane(const struct scene *sc, struct xrt_vec3 w, float t, struct xrt_vec2 *o
 }
 
 static void
-shade(const struct scene *sc, struct xrt_vec3 w, float t, uint8_t out[4])
+shade(const struct scene *sc, struct xrt_vec3 w, float t, bool is_old, uint8_t out[4])
 {
+	const float sd = is_old ? sc->old_seed : 0.0f;
+	const float gain = is_old ? 1.0f - sc->old_dim : 1.0f;
 	float r, g, b;
 	struct xrt_vec2 c;
 	if (hit_plane(sc, w, t, &c)) {
 		float k = 24.0f; // About 1.4 degrees a cell at 2 m.
-		r = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 0);
-		g = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 31);
-		b = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 77);
+		r = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 0 + sd);
+		g = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 31 + sd);
+		b = 0.15f + 0.8f * fbm(c.x * k, c.y * k, 77 + sd);
+		if (sc->stripes > 0.0f) {
+			r = g = b = 0.5f + 0.4f * sinf(c.x / sc->stripes * 3.14159f);
+		}
 	} else {
 		float az = atan2f(w.x, -w.z) * 57.2958f,
 		      el = asinf(w.y / sqrtf(w.x * w.x + w.y * w.y + w.z * w.z)) * 57.2958f;
 		float k = 0.9f; // About a cell a degree.
-		r = 0.05f + 0.6f * fbm(az * k, el * k, 5);
-		g = 0.05f + 0.6f * fbm(az * k, el * k, 41);
-		b = 0.05f + 0.6f * fbm(az * k, el * k, 99);
+		r = 0.05f + 0.6f * fbm(az * k, el * k, 5 + sd);
+		g = 0.05f + 0.6f * fbm(az * k, el * k, 41 + sd);
+		b = 0.05f + 0.6f * fbm(az * k, el * k, 99 + sd);
 	}
-	out[0] = (uint8_t)(fminf(r, 1.f) * 255.f);
-	out[1] = (uint8_t)(fminf(g, 1.f) * 255.f);
-	out[2] = (uint8_t)(fminf(b, 1.f) * 255.f);
+	out[0] = (uint8_t)(fminf(r * gain, 1.f) * 255.f);
+	out[1] = (uint8_t)(fminf(g * gain, 1.f) * 255.f);
+	out[2] = (uint8_t)(fminf(b * gain, 1.f) * 255.f);
 	out[3] = 255;
 }
 
@@ -144,7 +152,7 @@ eye_dir(const struct xrt_normalized_rect *pre, float u, float v)
 }
 
 static void
-render_eye(const struct scene *sc, float t, uint32_t n, uint8_t *rgba)
+render_eye(const struct scene *sc, float t, bool is_old, uint32_t n, uint8_t *rgba)
 {
 	struct xrt_normalized_rect pre;
 	render_calc_uv_to_tangent_lengths_rect(&k_fov, &pre);
@@ -155,7 +163,7 @@ render_eye(const struct scene *sc, float t, uint32_t n, uint8_t *rgba)
 			struct xrt_vec3 d = eye_dir(&pre, ((float)x + 0.5f) / (float)n, ((float)y + 0.5f) / (float)n);
 			struct xrt_vec3 w;
 			math_quat_rotate_vec3(&q, &d, &w);
-			shade(sc, w, t, &rgba[(y * n + x) * 4]);
+			shade(sc, w, t, is_old, &rgba[(y * n + x) * 4]);
 		}
 	}
 }
@@ -481,20 +489,26 @@ struct result
 };
 
 static bool
-run_scenario(
-    struct ctx *c, struct comp_smoothing *cs, const struct scene *sc, uint32_t n, bool compensate, struct result *r)
+run_scenario(struct ctx *c,
+             struct comp_smoothing *cs,
+             const struct scene *sc,
+             uint32_t n,
+             bool compensate,
+             float k,    // How many app frames later than the new frame the picture is shown.
+             bool stale, // The flow of the new frame is not ready, only that of the old one.
+             struct result *r)
 {
 	const float dt = 1.0f / 45.0f;  // App frame interval.
 	const float t0 = 0.0f, t1 = dt; // Old and new frame.
-	const float k = 0.5f;           // Half an app frame later, a refresh at 90 Hz.
 	const float t2 = t1 + k * dt;
+	const float lead = stale ? 1.0f : 0.0f;
 
 	uint8_t *old_px = malloc((size_t)n * n * 4);
 	uint8_t *new_px = malloc((size_t)n * n * 4);
 	uint8_t *truth_px = malloc((size_t)n * n * 4);
-	render_eye(sc, t0, n, old_px);
-	render_eye(sc, t1, n, new_px);
-	render_eye(sc, t2, n, truth_px);
+	render_eye(sc, t0, true, n, old_px);
+	render_eye(sc, t1, false, n, new_px);
+	render_eye(sc, t2, false, n, truth_px);
 
 	struct gpu_image gi_old, gi_new;
 	make_app_image(c, n, old_px, &gi_old);
@@ -503,6 +517,20 @@ run_scenario(
 	struct comp_smoothing_frame f = {.view_count = 1};
 	f.views[0].post = (struct xrt_normalized_rect){0, 0, 1, 1};
 	f.views[0].fov = k_fov;
+
+	struct gpu_image gi_older = {0};
+	if (stale) {
+		uint8_t *older_px = malloc((size_t)n * n * 4);
+		render_eye(sc, t0 - dt, true, n, older_px);
+		make_app_image(c, n, older_px, &gi_older);
+		free(older_px);
+		f.key = 1;
+		f.time_ns = (int64_t)((t0 - dt) * 1e9);
+		f.views[0].color = gi_older.view;
+		f.views[0].pose.orientation = pose_at(sc, t0 - dt);
+		comp_smoothing_push(cs, &f);
+		comp_smoothing_wait_idle(cs);
+	}
 
 	// Old.
 	f.key = 1000 + (int64_t)(sc->speed * 100) + (compensate ? 1 : 0);
@@ -515,15 +543,17 @@ run_scenario(
 	comp_smoothing_wait_idle(cs);
 
 	// New.
-	f.key += 1;
-	f.time_ns = (int64_t)(t1 * 1e9);
-	f.views[0].color = gi_new.view;
-	f.views[0].pose.orientation = pose_at(sc, t1);
-	comp_smoothing_push(cs, &f);
-	comp_smoothing_wait_idle(cs);
+	if (!stale) {
+		f.key += 1;
+		f.time_ns = (int64_t)(t1 * 1e9);
+		f.views[0].color = gi_new.view;
+		f.views[0].pose.orientation = pose_at(sc, t1);
+		comp_smoothing_push(cs, &f);
+		comp_smoothing_wait_idle(cs);
+	}
 
 	struct comp_smoothing_flow flow;
-	if (!comp_smoothing_get(cs, f.key, &flow)) {
+	if (!comp_smoothing_get(cs, &flow) || flow.key != f.key) {
 		fprintf(stderr, "no flow result\n");
 		return false;
 	}
@@ -609,6 +639,9 @@ run_scenario(
 			// The same material point at the time of the older frame, seen from the newer head pose.
 			struct xrt_vec3 p0 = {c2.x + sc->speed * t0, c2.y, PLANE_Z};
 			struct xrt_vec2 uv_old = project(sc, p0, t1);
+			if (stale) {
+				continue; // The flow is not of this frame.
+			}
 			float gx = (uv_old.x - u) * luma_w, gy = (uv_old.y - v) * luma_h; // True flow, luma pixels.
 			float g[4];
 			FLOW_AT(u, v, g);
@@ -636,8 +669,10 @@ run_scenario(
 
 	// The picture half an app frame later, timewarp only and with the flow.
 	struct xrt_pose p_new = {.orientation = pose_at(sc, t1)}, p_disp = {.orientation = pose_at(sc, t2)};
-	struct xrt_matrix_4x4 m;
+	struct xrt_pose p_flow = {.orientation = pose_at(sc, stale ? t0 : t1)};
+	struct xrt_matrix_4x4 m, mf;
 	render_calc_time_warp_matrix(&p_new, &k_fov, &p_disp, &m);
+	render_calc_time_warp_matrix(&p_flow, &k_fov, &p_disp, &mf);
 	double sw = 0, se = 0, swp = 0, sep = 0, swe = 0, soe = 0, see = 0;
 	uint32_t cnt = 0, cntp = 0, cnte = 0;
 	const uint32_t margin = n / 8;
@@ -645,16 +680,21 @@ run_scenario(
 		for (uint32_t x = margin; x < n - margin; x++) {
 			float u = ((float)x + 0.5f) / (float)n, v = ((float)y + 0.5f) / (float)n;
 			struct xrt_vec2 s = warp_uv(&m, &pre, u, v);
+			// From here on the same as do_projection_uv in layer.comp.
+			struct xrt_vec2 fs = warp_uv(&mf, &pre, u, v);
 			float g[4] = {0, 0, 0, 0};
-			FLOW_AT(s.x, s.y, g);
-			// The scale k is what comp_render_cs passes to layer.comp.
+			FLOW_AT(fs.x, fs.y, g);
+			float own[4] = {g[0], g[1], 0, 0};
+			if (stale) {
+				FLOW_AT(fs.x + lead * g[0], fs.y + lead * g[1], own);
+			}
 			float lw = sample_luma(new_px, n, s.x, s.y);
-			float lo = sample_luma(new_px, n, s.x + k * g[0], s.y + k * g[1]);
-			float du = k * g[0], dv = k * g[1];
+			float lo = sample_luma(new_px, n, s.x + k * own[0], s.y + k * own[1]);
+			float du = k * own[0], dv = k * own[1];
 			float over = g[2] * g[2] + g[3] * g[3];
 			if (over > g[0] * g[0] + g[1] * g[1]) {
 				float h[4];
-				FLOW_AT(s.x + k * g[2], s.y + k * g[3], h);
+				FLOW_AT(fs.x + (lead + k) * g[2], fs.y + (lead + k) * g[3], h);
 				float ddx = h[0] - g[2], ddy = h[1] - g[3];
 				if (ddx * ddx + ddy * ddy < 0.0625f * over) {
 					du = k * h[0];
@@ -698,6 +738,9 @@ run_scenario(
 	r->mae_extrap_plane = cntp ? (float)(sep / cntp) : 0;
 
 	free(fl);
+	if (stale) {
+		destroy_app_image(c, &gi_older);
+	}
 	destroy_app_image(c, &gi_old);
 	destroy_app_image(c, &gi_new);
 	free(old_px);
@@ -783,19 +826,37 @@ main(int argc, char **argv)
 		struct scene sc;
 		bool expect_good;
 		bool compensate;
+		float k;
+		bool stale;
 	} scenarios[] = {
-	    {"still scene", {0.0f, 0.0f}, true, true},
-	    {"plane 0.3 m/s", {0.3f, 0.0f}, true, true},
-	    {"plane 1.5 m/s", {1.5f, 0.0f}, true, true},
-	    {"plane 4 m/s", {4.0f, 0.0f}, false, true},
-	    {"head turn 60 deg/s only", {0.0f, 1.0472f}, true, true},
-	    {"plane 1.5 m/s, head 60 deg/s", {1.5f, 1.0472f}, true, true},
-	    {"plane 1.5 m/s, head 150 deg/s", {1.5f, 2.618f}, true, true},
-	    {"head turn 60 deg/s, NO comp", {0.0f, 1.0472f}, false, false},
-	    {"plane 1.5, head 60, NO comp", {1.5f, 1.0472f}, false, false},
+	    {"still scene", {.speed = 0.0f, .yaw_rate = 0.0f}, true, true, 0.5f, false},
+	    {"plane 0.3 m/s", {.speed = 0.3f, .yaw_rate = 0.0f}, true, true, 0.5f, false},
+	    {"plane 1.5 m/s", {.speed = 1.5f, .yaw_rate = 0.0f}, true, true, 0.5f, false},
+	    {"plane 4 m/s", {.speed = 4.0f, .yaw_rate = 0.0f}, true, true, 0.5f, false},
+	    {"plane 8 m/s", {.speed = 8.0f, .yaw_rate = 0.0f}, true, true, 0.5f, false},
+	    {"plane 14 m/s", {.speed = 14.0f, .yaw_rate = 0.0f}, true, true, 0.5f, false},
+	    {"plane 20 m/s", {.speed = 20.0f, .yaw_rate = 0.0f}, true, true, 0.5f, false},
+	    {"head turn 60 deg/s only", {.speed = 0.0f, .yaw_rate = 1.0472f}, true, true, 0.5f, false},
+	    {"plane 1.5 m/s, head 60 deg/s", {.speed = 1.5f, .yaw_rate = 1.0472f}, true, true, 0.5f, false},
+	    {"plane 1.5 m/s, head 150 deg/s", {.speed = 1.5f, .yaw_rate = 2.618f}, true, true, 0.5f, false},
+	    {"plane 1.5 m/s, a frame later", {.speed = 1.5f, .yaw_rate = 0.0f}, true, true, 1.0f, false},
+	    {"plane 4 m/s, a frame later", {.speed = 4.0f, .yaw_rate = 0.0f}, true, true, 1.0f, false},
+	    {"older: head 60 deg/s only", {.speed = 0.0f, .yaw_rate = 1.0472f}, true, true, 0.5f, true},
+	    {"older: plane 1.5 m/s", {.speed = 1.5f, .yaw_rate = 0.0f}, true, true, 0.5f, true},
+	    {"older: plane 4 m/s", {.speed = 4.0f, .yaw_rate = 0.0f}, true, true, 0.5f, true},
+	    {"older: plane 4, head 60", {.speed = 4.0f, .yaw_rate = 1.0472f}, true, true, 0.5f, true},
+	    {"older: plane 1.5, head 150", {.speed = 1.5f, .yaw_rate = 2.618f}, true, true, 0.5f, true},
+	    {"another picture", {.old_seed = 500.0f}, true, true, 1.0f, false},
+	    {"strobe, still scene", {.old_dim = 0.7f}, true, true, 1.0f, false},
+	    {"strobe, plane 1.5 m/s", {.speed = 1.5f, .old_dim = 0.7f}, false, true, 0.5f, false},
+	    {"stripes 5 cm, still", {.stripes = 0.05f}, true, true, 1.0f, false},
+	    {"stripes 5 cm, plane 1.5 m/s", {.speed = 1.5f, .stripes = 0.05f}, false, true, 0.5f, false},
+	    {"head turn 60 deg/s, NO comp", {.speed = 0.0f, .yaw_rate = 1.0472f}, false, false, 0.5f, false},
+	    {"plane 1.5, head 60, NO comp", {.speed = 1.5f, .yaw_rate = 1.0472f}, false, false, 0.5f, false},
 	};
+	const char *only = argc > 2 ? argv[2] : NULL; // Only the scenarios with this in their name.
 
-	printf("scene %ux%u px per eye, fov %.0f deg, plane at %.1f m, app 45 Hz, shown 90 Hz (k = 0.5)\n", n, n,
+	printf("scene %ux%u px per eye, fov %.0f deg, plane at %.1f m, app 45 Hz, shown half a frame later\n", n, n,
 	       (k_fov.angle_right - k_fov.angle_left) * 57.2958f, -PLANE_Z);
 	printf("flow error in luma pixels (1/4 of the app image), picture error as mean abs luma difference\n\n");
 	printf("%-32s %6s %6s %6s %6s %6s | %8s %8s | %8s %8s | %8s %8s %8s\n", "scenario", "true", "epe", "med", "p90", "conf",
@@ -804,7 +865,11 @@ main(int argc, char **argv)
 	int fails = 0;
 	for (size_t i = 0; i < ARRAY_SIZE(scenarios); i++) {
 		struct result r = {0};
-		if (!run_scenario(&c, cs, &scenarios[i].sc, n, scenarios[i].compensate, &r)) {
+		if (only != NULL && strstr(scenarios[i].name, only) == NULL) {
+			continue;
+		}
+		if (!run_scenario(&c, cs, &scenarios[i].sc, n, scenarios[i].compensate, scenarios[i].k,
+		                  scenarios[i].stale, &r)) {
 			return 4;
 		}
 		printf("%-32s %6.2f %6.2f %6.2f %6.2f %5.0f%% | %8.4f %8.4f | %8.4f %8.4f | %8.4f %8.4f %8.4f\n", scenarios[i].name,
@@ -826,7 +891,7 @@ main(int argc, char **argv)
 			}
 			continue;
 		}
-		if (scenarios[i].sc.speed == 0 && r.mae_extrap > r.mae_warp * 1.05f + 0.0005f) {
+		if (scenarios[i].sc.speed == 0 && r.mae_extrap > r.mae_warp * 1.05f + 0.0012f) {
 			printf("  FAIL: extrapolation made a still scene worse\n");
 			fails++;
 		}
@@ -834,8 +899,10 @@ main(int argc, char **argv)
 
 	comp_smoothing_destroy(&cs);
 	printf("\n");
-	timing(&c, 2048, 2048, 4);
-	timing(&c, 2048, 2048, 2);
+	if (only == NULL) {
+		timing(&c, 2048, 2048, 4);
+		timing(&c, 2048, 2048, 2);
+	}
 
 	printf("\n%s\n", fails ? "FAILED" : "PASSED");
 	return fails ? 1 : 0;

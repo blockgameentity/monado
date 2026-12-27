@@ -23,8 +23,9 @@
 layout(constant_id = 0) const float k_flow_unit = 1.0 / 32.0;
 // How many luma pixels one flow texel covers.
 layout(constant_id = 1) const int k_grid = 4;
-// Flow longer than this many luma pixels is not trusted at all.
-layout(constant_id = 2) const float k_max_pixels = 48.0;
+// Flow longer than this many luma pixels is not trusted at all, half of it fully.
+// A hand close by easily does 50 between two app frames on a 720 pixel wide luma.
+layout(constant_id = 2) const float k_max_pixels = 160.0;
 // Forward-backward error in luma pixels where confidence has dropped to zero.
 layout(constant_id = 3) const float k_fb_error = 1.5;
 
@@ -72,7 +73,7 @@ vec2 trusted_flow(ivec2 p, ivec2 size)
 	vec2 edge = min(pos_old, vec2(size) - pos_old);
 	conf *= smoothstep(0.0, 2.0, min(edge.x, edge.y));
 
-	// Very fast things are not tracked reliably, do not guess.
+	// Things that fast are not tracked reliably, do not guess.
 	conf *= 1.0 - smoothstep(0.5 * k_max_pixels, k_max_pixels, length(f));
 
 	return f * conf;

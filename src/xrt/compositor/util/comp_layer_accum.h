@@ -56,8 +56,13 @@ struct comp_layer
 	{
 		//! Flow image per view, RGBA16F, shader read only, NULL for none.
 		VkImageView flow[XRT_MAX_VIEWS];
-		//! How many app frame intervals to extrapolate.
+		//! How many intervals of the flow to extrapolate.
 		float scale;
+		//! How many intervals older the frame of the flow is, 0 if it is the one shown.
+		float lead;
+		//! What that frame was rendered with, per view.
+		struct xrt_pose poses[2];
+		struct xrt_fov fovs[2];
 	} smoothing;
 };
 

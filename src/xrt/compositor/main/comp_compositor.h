@@ -179,6 +179,8 @@ struct comp_compositor
 
 	//! For the log line, how many app frame intervals the extrapolated ticks were out, summed.
 	double smoothing_k_sum;
+	//! Of the extrapolated, with the flow of the frame before, and repeats that had none at all.
+	uint64_t smoothing_older, smoothing_missing;
 };
 
 

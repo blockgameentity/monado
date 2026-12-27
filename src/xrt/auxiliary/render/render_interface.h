@@ -1282,7 +1282,11 @@ struct render_compute_layer_ubo_data
 			float flow_scale;
 		} image_info;
 
-		//! Shared between cylinder and equirect2.
+		/*!
+		 * Shared between cylinder and equirect2. Projection layers with
+		 * motion smoothing: the timewarp matrix from the frame the flow
+		 * is of, like transforms is that from the frame shown.
+		 */
 		struct xrt_matrix_4x4 mv_inverse;
 
 
@@ -1316,6 +1320,14 @@ struct render_compute_layer_ubo_data
 
 		//! FOV and timewarp matrix
 		struct xrt_matrix_4x4 transforms;
+
+		//! Motion smoothing.
+		struct
+		{
+			//! How many intervals the frame shown is newer than that of the flow.
+			float lead;
+			float padding[3];
+		} flow_params;
 
 		//! Chroma key parameters (per layer)
 		struct render_chroma_key_info chroma_key;

@@ -255,6 +255,7 @@ do_cs_projection_layer(const struct comp_layer *layer,
 		src_image_views[cur_image] = layer->smoothing.flow[view_index];
 		ubo_data->layers[cur_layer].image_info.flow_image_index = cur_image++;
 		ubo_data->layers[cur_layer].image_info.flow_scale = layer->smoothing.scale;
+		ubo_data->layers[cur_layer].flow_params.lead = layer->smoothing.lead;
 	}
 
 	// Depth
@@ -296,10 +297,19 @@ do_cs_projection_layer(const struct comp_layer *layer,
 		    &vd->fov,                                 //
 		    new_pose,                                 //
 		    &ubo_data->layers[cur_layer].transforms); //
+
+		if (layer->smoothing.flow[view_index] != VK_NULL_HANDLE) {
+			render_calc_time_warp_matrix(                 //
+			    &layer->smoothing.poses[view_index],      //
+			    &layer->smoothing.fovs[view_index],       //
+			    new_pose,                                 //
+			    &ubo_data->layers[cur_layer].mv_inverse); //
+		}
 	} else {
 		render_calc_time_warp_projection(             //
 		    &vd->fov,                                 //
 		    &ubo_data->layers[cur_layer].transforms); //
+		ubo_data->layers[cur_layer].mv_inverse = ubo_data->layers[cur_layer].transforms;
 	}
 
 	*out_cur_image = cur_image;

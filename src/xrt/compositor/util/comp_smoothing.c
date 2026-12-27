@@ -13,6 +13,7 @@
 #include "util/u_debug.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
+#include "util/u_thread_priority.h"
 #include "vk/vk_mini_helpers.h"
 #include "render/render_interface.h"
 #include "render_shaders_interface.h"
@@ -29,6 +30,7 @@ DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_flow_unit, "XRT_SMOOTHING_FLOW_UNIT", 1.0f
 DEBUG_GET_ONCE_BOOL_OPTION(smoothing_debug_stats, "XRT_SMOOTHING_DEBUG_STATS", false)
 DEBUG_GET_ONCE_NUM_OPTION(smoothing_perf, "XRT_SMOOTHING_PERF", 1)
 DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_fb_error, "XRT_SMOOTHING_FB_ERROR", 1.5f)
+DEBUG_GET_ONCE_FLOAT_OPTION(smoothing_max_pixels, "XRT_SMOOTHING_MAX_PIXELS", 160.0f)
 
 //! Flow results that are not written to while the compositor may still read the last two it was given.
 #define SLOTS 4
@@ -135,6 +137,8 @@ struct comp_smoothing
 		int64_t key;
 		int64_t time_ns;
 		int64_t prev_time_ns;
+		struct xrt_pose pose[COMP_SMOOTHING_MAX_VIEWS];
+		struct xrt_fov fov[COMP_SMOOTHING_MAX_VIEWS];
 		uint32_t recent[2]; //!< Slots given out last by get.
 		uint32_t last_given;
 		struct comp_smoothing_stats stats;
@@ -310,7 +314,12 @@ create_pipelines(struct comp_smoothing *cs, const struct render_shaders *shaders
 		int32_t grid;
 		float max_pixels;
 		float fb_error;
-	} rv = {debug_get_float_option_smoothing_flow_unit(), GRID, 48.0f, debug_get_float_option_smoothing_fb_error()};
+	} rv = {
+	    debug_get_float_option_smoothing_flow_unit(),
+	    GRID,
+	    debug_get_float_option_smoothing_max_pixels(),
+	    debug_get_float_option_smoothing_fb_error(),
+	};
 	VkSpecializationMapEntry rv_map[4] = {
 	    {0, offsetof(__typeof__(rv), unit), sizeof(float)},
 	    {1, offsetof(__typeof__(rv), grid), sizeof(int32_t)},
@@ -789,6 +798,9 @@ worker_run(void *ptr)
 	struct comp_smoothing *cs = (struct comp_smoothing *)ptr;
 	struct vk_bundle *vk = cs->vk;
 
+	// Mostly waits for the GPU, but has to be done before the next refresh.
+	u_try_to_set_realtime_priority_on_thread(U_LOGGING_INFO, "Motion Smoothing");
+
 	os_thread_helper_lock(&cs->thread);
 	while (os_thread_helper_is_running_locked(&cs->thread)) {
 		if (!cs->job.pending) {
@@ -846,6 +858,11 @@ worker_run(void *ptr)
 				cs->res.key = key;
 				cs->res.time_ns = time_ns;
 				cs->res.prev_time_ns = prev_time_ns;
+				// Nothing is pushed while the job is busy, so this is still that frame.
+				for (uint32_t i = 0; i < cs->view_count; i++) {
+					cs->res.pose[i] = cs->hist.pose[i];
+					cs->res.fov[i] = cs->hist.fov[i];
+				}
 			}
 			cs->res.stats.frames_done++;
 		}
@@ -1179,16 +1196,19 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 }
 
 bool
-comp_smoothing_get(struct comp_smoothing *cs, int64_t key, struct comp_smoothing_flow *out_flow)
+comp_smoothing_get(struct comp_smoothing *cs, struct comp_smoothing_flow *out_flow)
 {
 	bool ret = false;
 
 	os_mutex_lock(&cs->res.lock);
-	if (cs->res.valid && cs->res.key == key) {
+	if (cs->res.valid) {
 		for (uint32_t i = 0; i < cs->view_count; i++) {
 			out_flow->views[i] = cs->v[i].out[cs->res.slot].view;
+			out_flow->poses[i] = cs->res.pose[i];
+			out_flow->fovs[i] = cs->res.fov[i];
 		}
 		out_flow->slot = cs->res.slot;
+		out_flow->key = cs->res.key;
 		out_flow->time_ns = cs->res.time_ns;
 		out_flow->prev_time_ns = cs->res.prev_time_ns;
 
@@ -1279,7 +1299,7 @@ comp_smoothing_push(struct comp_smoothing *cs, const struct comp_smoothing_frame
 }
 
 bool
-comp_smoothing_get(struct comp_smoothing *cs, int64_t key, struct comp_smoothing_flow *out_flow)
+comp_smoothing_get(struct comp_smoothing *cs, struct comp_smoothing_flow *out_flow)
 {
 	return false;
 }
