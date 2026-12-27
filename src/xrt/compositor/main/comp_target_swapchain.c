@@ -11,6 +11,8 @@
 
 #include "os/os_threading.h"
 
+#include "math/m_api.h"
+
 #include "util/u_misc.h"
 #include "util/u_pacing.h"
 #include "util/u_debug.h"
@@ -510,6 +512,79 @@ get_surface_counter_val(struct comp_target *ct)
 	return counter_val;
 }
 
+/*
+ * Every vblank event is a kernel object that is made and freed again. On NVIDIA
+ * both wait for a lock of the whole driver, which is held for as long as any
+ * process opens or closes the GPU, and the driver keeps presents and submits of
+ * this process waiting along with it. With an event for every frame, programs
+ * that started and stopped froze the headset for up to 200ms at a time.
+ *
+ * The display's clock is steady, so the pacer only needs events on every frame to
+ * find the vblank. After that a few of them now and then keep it there, further
+ * and further apart as the pacer learns the exact period from them.
+ */
+
+//! Events in a row after the swapchain has been created.
+#define VBLANK_EVENTS_SETTLE (24)
+
+//! Events in a row after a pause.
+#define VBLANK_EVENTS_CHECK (2)
+
+//! Events in a row if the vblank has moved, enough for the pacer to accept it.
+#define VBLANK_EVENTS_MOVED (16)
+
+//! An event this far from where it was expected is late or the vblank has moved.
+#define VBLANK_MOVED_NS (U_TIME_1MS_IN_NS)
+
+//! Time between checks, doubles from the first to the second.
+#define VBLANK_PAUSE_MIN_NS (U_TIME_1S_IN_NS)
+#define VBLANK_PAUSE_MAX_NS (30 * U_TIME_1S_IN_NS)
+
+//! Start over with an event on every frame, call with the event_thread lock held.
+static void
+vblank_events_restart_locked(struct comp_target_swapchain *cts, uint32_t count)
+{
+	cts->vblank.events_left = count;
+	cts->vblank.paused_until_ns = 0;
+	cts->vblank.pause_ns = VBLANK_PAUSE_MIN_NS;
+}
+
+//! Decides if and when to ask for more events, call with the event_thread lock held.
+static void
+vblank_event_done_locked(struct comp_target_swapchain *cts, int64_t began_ns, int64_t when_ns, int64_t ended_ns)
+{
+	const int64_t period_ns = cts->base.c->settings.nominal_frame_interval_ns;
+
+	if (cts->vblank.events_left > 0) {
+		cts->vblank.events_left--;
+	}
+
+	const bool checking = cts->vblank.events_left < VBLANK_EVENTS_CHECK;
+
+	if (when_ns > 0) {
+		int64_t off_ns = (when_ns - cts->vblank.last_good_ns) % period_ns;
+		off_ns = MIN(off_ns, period_ns - off_ns);
+
+		if (off_ns < VBLANK_MOVED_NS || !checking || cts->vblank.last_good_ns == 0) {
+			cts->vblank.last_good_ns = when_ns;
+		} else if (cts->vblank.pause_ns > VBLANK_PAUSE_MIN_NS) {
+			vblank_events_restart_locked(cts, VBLANK_EVENTS_MOVED);
+			return;
+		}
+	}
+
+	// Waiting for the next vblank takes at most a frame, the rest is the driver being held up.
+	const bool held_up = ended_ns - began_ns > period_ns + period_ns / 2;
+
+	if (cts->vblank.events_left > 0 && !(checking && held_up)) {
+		return;
+	}
+
+	cts->vblank.events_left = VBLANK_EVENTS_CHECK;
+	cts->vblank.paused_until_ns = ended_ns + cts->vblank.pause_ns;
+	cts->vblank.pause_ns = MIN(cts->vblank.pause_ns * 2, VBLANK_PAUSE_MAX_NS);
+}
+
 static bool
 vblank_event_func(struct comp_target *ct, int64_t *out_timestamp_ns)
 {
@@ -621,10 +696,14 @@ run_vblank_event_thread(void *ptr)
 		os_thread_helper_unlock(&cts->vblank.event_thread);
 
 		int64_t when_ns = 0;
+		int64_t began_ns = os_monotonic_get_ns();
 		bool valid = vblank_event_func(ct, &when_ns);
+		int64_t ended_ns = os_monotonic_get_ns();
 
 		// Just keep swimming.
 		os_thread_helper_lock(&cts->vblank.event_thread);
+
+		vblank_event_done_locked(cts, began_ns, valid ? when_ns : 0, ended_ns);
 
 		if (valid) {
 			cts->vblank.last_vblank_ns = when_ns;
@@ -928,6 +1007,11 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	}
 
 	if (vk->has_EXT_display_control && cts->display != VK_NULL_HANDLE) {
+		// The vblank can be anywhere after a mode set, find it again.
+		os_thread_helper_lock(&cts->vblank.event_thread);
+		vblank_events_restart_locked(cts, VBLANK_EVENTS_SETTLE);
+		os_thread_helper_unlock(&cts->vblank.event_thread);
+
 		if (cts->vblank.thread_running) {
 			// Already running.
 		} else if (create_vblank_event_thread(ct)) {
@@ -1085,7 +1169,7 @@ comp_target_swapchain_present(struct comp_target *ct,
 #ifdef VK_EXT_display_control
 	if (cts->vblank.thread_running) {
 		os_thread_helper_lock(&cts->vblank.event_thread);
-		if (!cts->vblank.should_wait) {
+		if (!cts->vblank.should_wait && os_monotonic_get_ns() >= cts->vblank.paused_until_ns) {
 			cts->vblank.should_wait = true;
 			os_thread_helper_signal_locked(&cts->vblank.event_thread);
 		}

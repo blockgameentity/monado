@@ -9,6 +9,8 @@
 
 #include "os/os_time.h"
 
+#include "math/m_api.h"
+
 #include "util/u_var.h"
 #include "util/u_time.h"
 #include "util/u_misc.h"
@@ -71,6 +73,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 
 //! This many vblank events in a row have to disagree with the estimate to replace it.
 #define VBLANK_RELOCK_COUNT (10)
+
+//! Events this many frames apart are used to measure the display's exact period.
+#define VBLANK_LEARN_MIN_PERIODS (90)
+
+//! The exact period is at most this fraction of the nominal one off, 100ppm.
+#define VBLANK_LEARN_LIMIT_DIV (10000)
 
 //! A frame's GPU work that starts this long after the wake up was held up by something.
 #define QUEUED_MIN_WAIT_NS (U_TIME_1MS_IN_NS)
@@ -194,6 +202,9 @@ struct fake_timing
 
 	//! Vblank events in a row that did not fit @ref last_present_time_ns.
 	uint32_t vblank_outlier_count;
+
+	//! The period of the display's mode, @ref frame_period_ns is what its events measure.
+	int64_t nominal_period_ns;
 
 	//! Has any vblank event been received?
 	bool vblank_locked;
@@ -660,6 +671,25 @@ pc_info_gpu(
 #endif
 }
 
+/*!
+ * A display's clock is some millionths off its mode's period, which adds up when
+ * there have been no events for a while. The error after such a pause tells by how much.
+ */
+static void
+learn_period(struct fake_timing *ft, int64_t periods, int64_t error_ns)
+{
+	if (periods < VBLANK_LEARN_MIN_PERIODS) {
+		return;
+	}
+
+	// As above, late events are most likely just late.
+	int64_t change_ns = error_ns / periods / (error_ns < 0 ? 1 : 4);
+	int64_t limit_ns = ft->nominal_period_ns / VBLANK_LEARN_LIMIT_DIV;
+
+	ft->frame_period_ns = CLAMP(ft->frame_period_ns + change_ns, //
+	                            ft->nominal_period_ns - limit_ns, ft->nominal_period_ns + limit_ns);
+}
+
 static void
 pc_update_vblank_from_display_control(struct u_pacing_compositor *upc, int64_t last_vblank_ns)
 {
@@ -693,6 +723,7 @@ pc_update_vblank_from_display_control(struct u_pacing_compositor *upc, int64_t l
 		error_ns = error_ns < 0 ? error_ns / 4 : 0;
 	} else {
 		ft->vblank_outlier_count = 0;
+		learn_period(ft, periods, error_ns);
 		error_ns = error_ns < 0 ? error_ns / 4 : error_ns / 32;
 	}
 
@@ -742,6 +773,7 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 	ft->base.update_present_offset = pc_update_present_offset;
 	ft->base.destroy = pc_destroy;
 	ft->frame_period_ns = estimated_frame_period_ns;
+	ft->nominal_period_ns = estimated_frame_period_ns;
 
 	snprintf(ft->cpu.name, ARRAY_SIZE(ft->cpu.name), "cpu");
 	snprintf(ft->draw.name, ARRAY_SIZE(ft->draw.name), "draw");

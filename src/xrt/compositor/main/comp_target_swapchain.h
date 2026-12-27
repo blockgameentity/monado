@@ -111,6 +111,18 @@ struct comp_target_swapchain
 
 		//! Skipping the event on the first vblank avoids a spurious VK_ERROR_OUT_OF_HOST_MEMORY error.
 		bool event_active;
+
+		//! Events to wait for on every present before pausing, protected by event_thread lock.
+		uint32_t events_left;
+
+		//! No events are asked for before this time, protected by event_thread lock.
+		int64_t paused_until_ns;
+
+		//! How long the next pause is, protected by event_thread lock.
+		int64_t pause_ns;
+
+		//! The last event that was where it was expected, only used by the event thread.
+		int64_t last_good_ns;
 	} vblank;
 
 	/*!

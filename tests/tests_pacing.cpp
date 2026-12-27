@@ -726,3 +726,54 @@ TEST_CASE("u_pacing_compositor_fake empties a full queue to the display")
 
 	u_pc_destroy(&upc);
 }
+
+TEST_CASE("u_pacing_compositor_fake keeps the vblank with few events")
+{
+	const int64_t period_ns = unanoseconds(11111us).count();
+
+	// The display's clock is never exactly at the nominal rate, 90ns are 8ppm.
+	const int64_t off_ns = GENERATE(-250, -90, 0, 90, 250);
+	CAPTURE(off_ns);
+
+	MockClock clock;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(XRT_SUCCESS == u_pc_fake_create(period_ns, clock.now(), &upc));
+
+	const int64_t first_ns = clock.now();
+	int64_t vblank = 1;
+	uint32_t random = 1;
+	auto vblank_ns = [&]() { return first_ns + vblank * (period_ns + off_ns); };
+
+	// The time of an event is when a thread woke up for it, now and then that is really late.
+	auto events = [&](int count) {
+		for (int i = 0; i < count; i++, vblank++) {
+			random = random * 1664525 + 1013904223;
+			int64_t late_ns = 20'000 + (random >> 16) % 60'000;
+			late_ns += (random >> 8) % 50 == 0 ? 3'000'000 : 0;
+			u_pc_update_vblank_from_display_control(upc, vblank_ns() + late_ns);
+		}
+	};
+
+	// How far off the vblank a frame's present time is.
+	auto error = [&]() {
+		clock.advance_to(vblank_ns());
+		CompositorPredictions p = beginUpdateAndPredict(upc, clock.now(), nullptr);
+		int64_t e = (p.desired_present_time_ns - first_ns) % (period_ns + off_ns);
+		return std::min(e, period_ns + off_ns - e);
+	};
+
+	events(24);
+	int64_t worst_ns = error();
+	for (int64_t pause_s : {1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30}) {
+		vblank += pause_s * 90;
+		worst_ns = std::max(worst_ns, error());
+		events(2);
+	}
+	CHECK(worst_ns < 400'000);
+
+	// Once the period is known a pause does not matter any more.
+	vblank += 30 * 90;
+	CHECK(error() < 150'000);
+
+	u_pc_destroy(&upc);
+}
